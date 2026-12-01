@@ -26,3 +26,8 @@ plan/
 .tmp-*
 temp_reference/
 release/
+
+# artefatos de release (build-deb / npm pack)
+/deb-package/
+*.deb
+*.tgz
