@@ -30,18 +30,10 @@ import { getProjectMemoryPathForSelector } from './memoryFileSelectorPaths.js';
 const teamMemPaths = feature('TEAMMEM') ? require('../../memdir/teamMemPaths.js') as typeof import('../../memdir/teamMemPaths.js') : null;
 /* eslint-enable @typescript-eslint/no-require-imports */
 
-interface ExtendedMemoryFileInfo extends MemoryFileInfo {
-  isNested?: boolean;
-  exists: boolean;
-}
 
 // Remember last selected path
 let lastSelectedPath: string | undefined;
 const OPEN_FOLDER_PREFIX = '__open_folder__';
-type Props = {
-  onSelect: (path: string) => void;
-  onCancel: () => void;
-};
 export function MemoryFileSelector(t0) {
   const $ = _c(58);
   const {

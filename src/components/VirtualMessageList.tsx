@@ -1,4 +1,5 @@
 import { c as _c } from "react-compiler-runtime";
+import { syncItemKeys } from '../utils/syncItemKeys.js';
 import type { RefObject } from 'react';
 import * as React from 'react';
 import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore } from 'react';
@@ -16,7 +17,7 @@ const HEADROOM = 3;
 import { logForDebugging } from '../utils/debug.js';
 import { sleep } from '../utils/sleep.js';
 import { renderableSearchText } from '../utils/transcriptSearch.js';
-import { isNavigableMessage, type MessageActionsNav, type MessageActionsState, type NavigableMessage, stripSystemReminders, toolCallOf } from './messageActions.js';
+import { isNavigableMessage, messageExpandKey, primaryInputOf, type MessageActionsNav, type MessageActionsState, type NavigableMessage, stripSystemReminders, toolCallOf } from './messageActions.js';
 
 // Fallback extractor: lower + cache here for callers without the
 // Messages.tsx tool-lookup path (tests, static contexts). Messages.tsx
@@ -68,6 +69,9 @@ export type JumpHandle = {
 };
 type Props = {
   messages: RenderableMessage[];
+  /** Rows can be replaced in place at an unchanged length (focus view), so
+   *  rebuild the key array whenever messages changes instead of appending. */
+  rekeyOnChange?: boolean;
   scrollRef: RefObject<ScrollBoxHandle | null>;
   /** Invalidates heightCache on change — cached heights from a different
    *  width are wrong (text rewrap → black screen on scroll-up after widen). */
@@ -159,27 +163,6 @@ function computeStickyPromptText(msg: RenderableMessage): string | null {
   return t;
 }
 
-/**
- * Virtualized message list for fullscreen mode. Split from Messages.tsx so
- * useVirtualScroll is called unconditionally (rules-of-hooks) — Messages.tsx
- * conditionally renders either this or a plain .map().
- *
- * The wrapping <Box ref> is the measurement anchor — MessageRow doesn't take
- * a ref. Single-child column Box passes Yoga height through unchanged.
- */
-type VirtualItemProps = {
-  itemKey: string;
-  msg: RenderableMessage;
-  idx: number;
-  measureRef: (key: string) => (el: DOMElement | null) => void;
-  expanded: boolean | undefined;
-  hovered: boolean;
-  clickable: boolean;
-  onClickK: (msg: RenderableMessage, cellIsBlank: boolean) => void;
-  onEnterK: (k: string) => void;
-  onLeaveK: (k: string) => void;
-  renderItem: (msg: RenderableMessage, idx: number) => React.ReactNode;
-};
 
 // Item wrapper with stable click handlers. The per-item closures were the
 // `operationNewArrowFunction` leafs → `FunctionExecutable::finalizeUnconditionally`
@@ -303,7 +286,8 @@ export function VirtualMessageList({
   jumpRef,
   onSearchMatchesChange,
   scanElement,
-  setPositions
+  setPositions,
+  rekeyOnChange
 }: Props): React.ReactNode {
   // Incremental key array. Streaming appends one message at a time; rebuilding
   // the full string array on every commit allocates O(n) per message (~1MB
@@ -312,13 +296,13 @@ export function VirtualMessageList({
   const keysRef = useRef<string[]>([]);
   const prevMessagesRef = useRef<typeof messages>(messages);
   const prevItemKeyRef = useRef(itemKey);
-  if (prevItemKeyRef.current !== itemKey || messages.length < keysRef.current.length || messages[0] !== prevMessagesRef.current[0]) {
-    keysRef.current = messages.map(m => itemKey(m));
-  } else {
-    for (let i = keysRef.current.length; i < messages.length; i++) {
-      keysRef.current.push(itemKey(messages[i]!));
-    }
-  }
+  const prevRekeyRef = useRef(rekeyOnChange ?? false);
+  keysRef.current = syncItemKeys(keysRef.current, prevMessagesRef.current, messages, itemKey, {
+    itemKeyChanged: prevItemKeyRef.current !== itemKey,
+    rekeyOnChange: rekeyOnChange ?? false,
+    wasRekeyOnChange: prevRekeyRef.current
+  });
+  prevRekeyRef.current = rekeyOnChange ?? false;
   prevMessagesRef.current = messages;
   prevItemKeyRef.current = itemKey;
   const keys = keysRef.current;
@@ -343,12 +327,17 @@ export function VirtualMessageList({
     return isNavigableMessage(messages[i]!);
   }, [getItemHeight, messages]);
   useImperativeHandle(cursorNavRef, (): MessageActionsNav => {
-    const select = (m: NavigableMessage) => setCursor?.({
-      uuid: m.uuid,
-      msgType: m.type,
-      expanded: false,
-      toolName: toolCallOf(m)?.name
-    });
+    const select = (m: NavigableMessage) => {
+      const primaryInput = primaryInputOf(m);
+      setCursor?.({
+        uuid: m.uuid,
+        msgType: m.type,
+        expanded: false,
+        expandKey: messageExpandKey(m),
+        toolName: toolCallOf(m)?.name,
+        primaryInputLineCount: primaryInput === undefined ? undefined : primaryInput.split('\n').length
+      });
+    };
     const selIdx = selectedIndex ?? -1;
     const scan = (from: number, dir: 1 | -1, pred: (i: number) => boolean = isVisible) => {
       for (let i = from; i >= 0 && i < messages.length; i += dir) {

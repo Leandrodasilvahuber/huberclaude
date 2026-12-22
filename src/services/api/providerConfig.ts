@@ -22,6 +22,8 @@ export type ResolvedProviderRequest = {
   requestedModel: string
   resolvedModel: string
   baseUrl: string
+  vertexProject?: string
+  vertexLocation?: string
   reasoning?: {
     effort: ReasoningEffort
   }
@@ -157,6 +159,7 @@ export function resolveProviderRequest(options?: {
   fallbackModel?: string
   reasoningEffortOverride?: ReasoningEffort
   processEnv?: NodeJS.ProcessEnv
+  preferBaseUrlRoute?: boolean
 }): ResolvedProviderRequest {
   const processEnv = options?.processEnv ?? process.env
 
@@ -194,4 +197,9 @@ export function resolveProviderRequest(options?: {
     reasoning,
     thinking: descriptor.thinking,
   }
+}
+
+/** Modelo configurado (OPENAI_MODEL) ou o padrão do OpenRouter. */
+export function getConfiguredOpenAIModel(fallback = DEFAULT_OPENROUTER_MODEL): string {
+  return process.env.OPENAI_MODEL?.trim() || fallback
 }

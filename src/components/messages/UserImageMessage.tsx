@@ -6,10 +6,6 @@ import { supportsHyperlinks } from '../../ink/supports-hyperlinks.js';
 import { Box, Text } from '../../ink.js';
 import { getStoredImagePath } from '../../utils/imageStore.js';
 import { MessageResponse } from '../MessageResponse.js';
-type Props = {
-  imageId?: number;
-  addMargin?: boolean;
-};
 
 /**
  * Renders an image attachment in user messages.

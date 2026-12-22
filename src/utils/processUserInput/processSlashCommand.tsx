@@ -13,7 +13,7 @@ import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, type A
 import { buildPostCompactMessages } from '../../services/compact/compact.js';
 import { resetMicrocompactState } from '../../services/compact/microCompact.js';
 import type { Progress as AgentProgress } from '../../tools/AgentTool/AgentTool.js';
-import { runAgent } from '../../tools/AgentTool/runAgent.js';
+import { getForkedCommandToolPool, runAgent } from '../../tools/AgentTool/runAgent.js';
 import { renderToolUseProgressMessage } from '../../tools/AgentTool/UI.js';
 import type { CommandResultDisplay } from '../../types/command.js';
 import { createAbortController } from '../abortController.js';
@@ -29,7 +29,7 @@ import { toArray } from '../generators.js';
 import { registerSkillHooks } from '../hooks/registerSkillHooks.js';
 import { logError } from '../log.js';
 import { enqueuePendingNotification } from '../messageQueueManager.js';
-import { createCommandInputMessage, createSyntheticUserCaveatMessage, createSystemMessage, createUserInterruptionMessage, createUserMessage, formatCommandInputTags, isCompactBoundaryMessage, isSystemLocalCommandMessage, normalizeMessages, prepareUserContent } from '../messages.js';
+import { createCommandInputMessage, createSyntheticUserCaveatMessage, createSystemMessage, createUserInterruptionMessage, createUserMessage, formatCommandInputTags, isCompactBoundaryMessage, isSystemLocalCommandMessage, MODEL_ONLY_SKILL_PREFIX, MODEL_ONLY_SKILL_SUFFIX, normalizeMessages, prepareUserContent, SLASH_FORM_NOTICE, UNKNOWN_SKILL_PREFIX } from '../messages.js';
 import type { ModelAlias } from '../model/aliases.js';
 import { parseToolListFromCLI } from '../permissions/permissionSetup.js';
 import { hasPermissionsToUseTool } from '../permissions/permissions.js';
@@ -91,13 +91,13 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
   // agent turn) cycles blocking user input. With this, N subagents run in
   // parallel and results trickle into the queue as they finish.
   //
-  // Gated on kairosEnabled (not CLAUDE_CODE_BRIEF) because the closed loop
+  // Gated on kairosEnabled (not OPENCLAUDE_BRIEF) because the closed loop
   // depends on assistant-mode invariants: scheduled_tasks.json exists,
   // the main agent knows to pipe results through SendUserMessage, and
   // isMeta prompts are hidden. Outside assistant mode, context:fork commands
   // are user-invoked skills (/commit etc.) that should run synchronously
   // with the progress UI.
-  if (feature('KAIROS') && (await context.getAppState()).kairosEnabled) {
+  if (false && (await context.getAppState()).kairosEnabled) {
     // Standalone abortController — background subagents survive main-thread
     // ESC (same policy as AgentTool's async path). They're cron-driven; if
     // killed mid-run they just re-fire on the next schedule.
@@ -142,7 +142,7 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
         if (!s.mcp.clients.some(c => c.type === 'pending')) break;
         await sleep(MCP_SETTLE_POLL_MS);
       }
-      const freshTools = context.options.refreshTools?.() ?? context.options.tools;
+      const freshTools = context.options.refreshTools?.({ forceDirectToolInventory: true }).tools ?? context.options.tools;
       const agentMessages: Message[] = [];
       for await (const message of runAgent({
         agentDefinition,
@@ -240,7 +240,7 @@ async function executeForkedSlashCommand(command: CommandBase & PromptCommand, a
       isAsync: false,
       querySource: 'agent:custom',
       model: command.model as ModelAlias | undefined,
-      availableTools: context.options.tools
+      ...getForkedCommandToolPool(agentDefinition, context)
     })) {
       agentMessages.push(message);
       const normalizedNew = normalizeMessages([message]);
@@ -317,13 +317,14 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
   const parsed = parseSlashCommand(inputString);
   if (!parsed) {
     logEvent('tengu_input_slash_missing', {});
-    const errorMessage = 'Commands are in the form `/command [args]`';
+    const errorMessage = SLASH_FORM_NOTICE;
     return {
       messages: [createSyntheticUserCaveatMessage(), ...attachmentMessages, createUserMessage({
         content: prepareUserContent({
           inputString: errorMessage,
           precedingInputBlocks
-        })
+        }),
+        isLocalNotice: true
       })],
       shouldQuery: false,
       resultText: errorMessage
@@ -351,13 +352,14 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
       logEvent('tengu_input_slash_invalid', {
         input: commandName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
-      const unknownMessage = `Unknown skill: ${commandName}`;
+      const unknownMessage = `${UNKNOWN_SKILL_PREFIX}${commandName}`;
       return {
         messages: [createSyntheticUserCaveatMessage(), ...attachmentMessages, createUserMessage({
           content: prepareUserContent({
             inputString: unknownMessage,
             precedingInputBlocks
-          })
+          }),
+          isLocalNotice: true
         }),
         // gh-32591: preserve args so the user can copy/resubmit without
         // retyping. System warning is UI-only (filtered before API).
@@ -526,7 +528,8 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
           precedingInputBlocks
         })
       }), createUserMessage({
-        content: `This skill can only be invoked by Claude, not directly by users. Ask Claude to use the "${commandName}" skill for you.`
+        content: `${MODEL_ONLY_SKILL_PREFIX}${commandName}${MODEL_ONLY_SKILL_SUFFIX}`,
+        isLocalNotice: true
       })],
       shouldQuery: false,
       command
@@ -863,11 +866,11 @@ async function getMessagesForPromptSlashCommand(command: CommandBase & PromptCom
   // skill content and allowedTools are useless. Instead, send a brief summary
   // telling the coordinator how to delegate this skill to a worker.
   //
-  // Workers run in-process and inherit CLAUDE_CODE_COORDINATOR_MODE from the
+  // Workers run in-process and inherit OPENCLAUDE_COORDINATOR_MODE from the
   // parent env, so we also check !context.agentId: agentId is only set for
   // subagents, letting workers fall through to getPromptForCommand and receive
   // the real skill content when they invoke the Skill tool.
-  if (feature('COORDINATOR_MODE') && isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE) && !context.agentId) {
+  if (feature('COORDINATOR_MODE') && isEnvTruthy(process.env.OPENCLAUDE_COORDINATOR_MODE) && !context.agentId) {
     const metadata = formatCommandLoadingMetadata(command, args);
     const parts: string[] = [`Skill "/${command.name}" is available for workers.`];
     if (command.description) {

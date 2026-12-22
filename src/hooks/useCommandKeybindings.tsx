@@ -9,20 +9,10 @@ import { c as _c } from "react-compiler-runtime";
  * Commands triggered via keybinding are treated as "immediate" - they execute right
  * away and preserve the user's existing input text (the prompt is not cleared).
  */
-import { useMemo } from 'react';
 import { useIsModalOverlayActive } from '../context/overlayContext.js';
 import { useOptionalKeybindingContext } from '../keybindings/KeybindingContext.js';
 import { useKeybindings } from '../keybindings/useKeybinding.js';
 import type { PromptInputHelpers } from '../utils/handlePromptSubmit.js';
-type Props = {
-  // onSubmit accepts additional parameters beyond what we pass here,
-  // so we use a rest parameter to allow any additional args
-  onSubmit: (input: string, helpers: PromptInputHelpers, ...rest: [speculationAccept?: undefined, options?: {
-    fromKeybinding?: boolean;
-  }]) => void;
-  /** Set to false to disable command keybindings (e.g., when a dialog is open) */
-  isActive?: boolean;
-};
 const NOOP_HELPERS: PromptInputHelpers = {
   setCursorOffset: () => {},
   clearBuffer: () => {},

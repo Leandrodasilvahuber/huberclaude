@@ -15,7 +15,7 @@ type InitializationState = 'not-started' | 'pending' | 'success' | 'failed'
 
 /**
  * Global singleton instance of the LSP server manager.
- * Initialized during Claude Code startup.
+ * Initialized during HuberClaude startup.
  */
 let lspManagerInstance: LSPServerManager | undefined
 
@@ -46,7 +46,19 @@ let initializationPromise: Promise<void> | undefined
  * tests on the same shard.
  */
 export function _resetLspManagerForTesting(): void {
+  lspManagerInstance = undefined
   initializationState = 'not-started'
+  initializationError = undefined
+  initializationPromise = undefined
+  initializationGeneration++
+}
+
+/** Install a complete manager double without mutating the module graph. */
+export function _setLspManagerForTesting(
+  manager: LSPServerManager | undefined,
+): void {
+  lspManagerInstance = manager
+  initializationState = manager ? 'success' : 'not-started'
   initializationError = undefined
   initializationPromise = undefined
   initializationGeneration++
@@ -57,7 +69,7 @@ export function _resetLspManagerForTesting(): void {
  * Returns undefined if not yet initialized, initialization failed, or still pending.
  *
  * Callers should check for undefined and handle gracefully, as initialization happens
- * asynchronously during Claude Code startup. Use getInitializationStatus() to
+ * asynchronously during HuberClaude startup. Use getInitializationStatus() to
  * distinguish between pending, failed, and not-started states.
  */
 export function getLspServerManager(): LSPServerManager | undefined {
@@ -94,17 +106,15 @@ export function getInitializationStatus():
 }
 
 /**
- * Check whether at least one language server is connected and healthy.
- * Backs LSPTool.isEnabled().
+ * Check whether at least one language server is configured and can be started
+ * or restarted lazily. Backs LSPTool.isEnabled().
  */
 export function isLspConnected(): boolean {
   if (initializationState === 'failed') return false
   const manager = getLspServerManager()
   if (!manager) return false
-  const servers = manager.getAllServers()
-  if (servers.size === 0) return false
-  for (const server of servers.values()) {
-    if (server.state !== 'error') return true
+  for (const server of manager.getAllServers().values()) {
+    if (!server.isCrashRecoveryExhausted) return true
   }
   return false
 }
@@ -135,7 +145,7 @@ export async function waitForInitialization(): Promise<void> {
 /**
  * Initialize the LSP server manager singleton.
  *
- * This function is called during Claude Code startup. It synchronously creates
+ * This function is called during HuberClaude startup. It synchronously creates
  * the manager instance, then starts async initialization (loading LSP configs)
  * in the background without blocking the startup process.
  *
@@ -255,7 +265,7 @@ export function reinitializeLspServerManager(): void {
 /**
  * Shutdown the LSP server manager and clean up resources.
  *
- * This should be called during Claude Code shutdown. Stops all running LSP servers
+ * This should be called during HuberClaude shutdown. Stops all running LSP servers
  * and clears internal state. Safe to call when not initialized (no-op).
  *
  * NOTE: Errors during shutdown are logged for monitoring but NOT propagated to the caller.

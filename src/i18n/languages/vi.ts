@@ -25,7 +25,7 @@ export const vi = {
     'Hiện tổng chi phí và thời lượng phiên hiện tại',
   'commands.diff.description': 'Xem thay đổi chưa commit và diff từng lượt',
   'commands.doctor.description':
-    'Chẩn đoán và xác minh cài đặt OpenClaude',
+    'Chẩn đoán và xác minh cài đặt HuberClaude',
   'commands.dream.description':
     'Chạy hợp nhất bộ nhớ — tổng hợp các phiên gần đây thành bộ nhớ lâu dài',
   'commands.effort.description': 'Đặt mức độ nỗ lực cho mô hình',
@@ -39,7 +39,7 @@ export const vi = {
   'commands.init.description':
     'Khởi tạo file hướng dẫn dự án mới với tài liệu codebase',
   'commands.insights.description':
-    'Tạo báo cáo phân tích các phiên OpenClaude',
+    'Tạo báo cáo phân tích các phiên HuberClaude',
   'commands.install-github-app.description':
     'Thiết lập Claude GitHub Actions cho kho lưu trữ',
   'commands.knowledge.description': 'Quản lý Knowledge Graph',
@@ -57,7 +57,7 @@ export const vi = {
     'Quản lý quy tắc cho phép & từ chối tool',
   'commands.plan.description':
     'Bật chế độ kế hoạch hoặc xem kế hoạch phiên hiện tại',
-  'commands.plugin.description': 'Quản lý plugin OpenClaude',
+  'commands.plugin.description': 'Quản lý plugin HuberClaude',
   'commands.provider.description': 'Quản lý hồ sơ nhà cung cấp API',
   'commands.pr-comments.description':
     'Lấy bình luận từ pull request GitHub',
@@ -68,6 +68,8 @@ export const vi = {
   'commands.request-size.description':
     'Hiện tải ngữ cảnh ước tính và các thành phần chính',
   'commands.resume.description': 'Tiếp tục cuộc hội thoại trước',
+  'commands.sessions.description':
+    'Liệt kê các cuộc hội thoại đã lưu để tiếp tục hoặc xóa',
   'commands.review.description': 'Đánh giá pull request',
   'commands.rewind.description':
     'Khôi phục mã và/hoặc cuộc hội thoại về điểm trước',
@@ -75,12 +77,12 @@ export const vi = {
     'Hoàn thành đánh giá bảo mật cho các thay đổi đang chờ trên nhánh hiện tại',
   'commands.skills.description': 'Hiển thị kỹ năng dạng sơ đồ; tạo, sửa hoặc xóa',
   'commands.stats.description':
-    'Hiện thống kê sử dụng và hoạt động OpenClaude',
+    'Hiện thống kê sử dụng và hoạt động HuberClaude',
   'commands.status.description':
-    'Hiển thị trạng thái OpenClaude bao gồm phiên bản, mô hình, tài khoản, kết nối API và trạng thái công cụ',
+    'Hiển thị trạng thái HuberClaude bao gồm phiên bản, mô hình, tài khoản, kết nối API và trạng thái công cụ',
   'commands.statusline.description':
-    'Thiết lập giao diện dòng trạng thái của OpenClaude',
-  'commands.stickers.description': 'Đặt mua sticker OpenClaude',
+    'Thiết lập giao diện dòng trạng thái của HuberClaude',
+  'commands.stickers.description': 'Đặt mua sticker HuberClaude',
   'commands.tasks.description': 'Liệt kê và quản lý tác vụ nền',
   'commands.terminal-setup.description':
     'Cài đặt phím tắt Shift+Enter để xuống dòng',
@@ -88,13 +90,13 @@ export const vi = {
   'commands.usage.description': 'Hiện số dư và chi tiêu OpenRouter',
   'commands.vim.description': 'Chuyển đổi giữa chế độ Vim và Normal',
   'commands.wiki.description':
-    'Khởi tạo và kiểm tra wiki dự án OpenClaude',
+    'Khởi tạo và kiểm tra wiki dự án HuberClaude',
   'skills.batch.description':
     'Nghiên cứu và lập kế hoạch cho một thay đổi quy mô lớn, rồi thực thi song song trên 5–30 agent worktree cô lập, mỗi agent mở một PR.',
   'skills.batch.whenToUse':
     'Dùng khi người dùng muốn thực hiện một thay đổi bao quát, cơ học trên nhiều file (migration, refactor, đổi tên hàng loạt) có thể chia thành các đơn vị song song độc lập.',
   'skills.debug.ant.description':
-    'Debug phiên Claude Code hiện tại bằng cách đọc debug log của phiên. Bao gồm toàn bộ event logging',
+    'Debug phiên HuberClaude hiện tại bằng cách đọc debug log của phiên. Bao gồm toàn bộ event logging',
   'skills.debug.default.description':
     'Bật debug logging cho phiên này và hỗ trợ chẩn đoán sự cố',
   'skills.loop.description':
@@ -104,5 +106,5 @@ export const vi = {
   'skills.simplify.description':
     'Đánh giá code đã thay đổi về mặt tái sử dụng, chất lượng và hiệu suất, sau đó sửa các vấn đề tìm được.',
   'skills.update-config.description':
-    'Sử dụng skill này để cấu hình Claude Code qua settings.json. Các hành vi tự động ("từ giờ khi X", "mỗi lần X", "bất cứ khi nào X", "trước/sau X") yêu cầu hooks được cấu hình trong settings.json - hệ thống thực thi hooks, không phải Claude, nên memory/preferences không thể thực hiện được. Cũng dùng cho: phân quyền ("cho phép X", "thêm quyền", "chuyển quyền"), biến môi trường ("set X=Y"), khắc phục sự cố hooks, hoặc bất kỳ thay đổi nào với settings.json/settings.local.json. Ví dụ: "cho phép lệnh npm", "thêm quyền bq vào settings toàn cục", "chuyển quyền sang user settings", "set DEBUG=true", "khi claude dừng hiển thị X". Với cài đặt đơn giản như theme/model, dùng Config tool.',
+    'Sử dụng skill này để cấu hình HuberClaude qua settings.json. Các hành vi tự động ("từ giờ khi X", "mỗi lần X", "bất cứ khi nào X", "trước/sau X") yêu cầu hooks được cấu hình trong settings.json - hệ thống thực thi hooks, không phải Claude, nên memory/preferences không thể thực hiện được. Cũng dùng cho: phân quyền ("cho phép X", "thêm quyền", "chuyển quyền"), biến môi trường ("set X=Y"), khắc phục sự cố hooks, hoặc bất kỳ thay đổi nào với settings.json/settings.local.json. Ví dụ: "cho phép lệnh npm", "thêm quyền bq vào settings toàn cục", "chuyển quyền sang user settings", "set DEBUG=true", "khi claude dừng hiển thị X". Với cài đặt đơn giản như theme/model, dùng Config tool.',
 } as const

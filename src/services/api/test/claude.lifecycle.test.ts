@@ -1,0 +1,923 @@
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type {
+  BetaMessage,
+  BetaMessageStreamParams,
+} from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import {
+  resetModelStringsForTestingOnly,
+  setAllowedSettingSources,
+  setFlagSettingsInline,
+  setFlagSettingsPath,
+} from '../../../bootstrap/state.js'
+import {
+  acquireSharedMutationLock,
+  releaseSharedMutationLock,
+} from '../../../test/sharedMutationLock.js'
+import { resetGrowthBook } from '../../analytics/growthbook.js'
+import { getEmptyToolPermissionContext } from '../../../Tool.js'
+import type { Message } from '../../../types/message.js'
+import { QueryLifecycleOperationTracker } from '../../../utils/queryLifecycle.js'
+import {
+  __getInterruptionTraceSnapshotForTests,
+  __resetInterruptionTraceForTests,
+  __waitForInterruptionTraceFlushForTests,
+  isInterruptionTraceEnabled,
+} from '../../../utils/interruptionTrace.js'
+import { asSystemPrompt } from '../../../utils/systemPromptType.js'
+import { enableConfigs } from '../../../utils/config.js'
+import { SETTING_SOURCES } from '../../../utils/settings/constants.js'
+import { resetSettingsCache } from '../../../utils/settings/settingsCache.js'
+import { type Options } from '../claude.js'
+import { EMPTY_USAGE } from '../emptyUsage.js'
+import {
+  providerModuleIsMocked,
+  REAL_PROVIDER_TEST_CHILD_ENV,
+  REAL_PROVIDER_TEST_TIMEOUT_MS,
+  runTestFileWithRealProviders,
+} from '../../../test/providerModuleIsolation.js'
+
+// Bun keeps mock.module() registrations process-global across test files.
+// Bind request modules only when the canonical provider module is real. When a
+// prior file replaced it, run this file in a clean child process instead.
+const _realProvidersModule = await import(
+  `../../../utils/model/providers.js?attributionReal=${Date.now()}-${Math.random()}`
+)
+const _loadedProvidersModule = await import('src/utils/model/providers.js')
+const runInProviderIsolatedChild =
+  process.env[REAL_PROVIDER_TEST_CHILD_ENV] !== '1' &&
+  providerModuleIsMocked(_loadedProvidersModule, _realProvidersModule)
+type ClaudeModule = typeof import('../claude.js')
+let executeNonStreamingRequest!: ClaudeModule['executeNonStreamingRequest']
+let queryHaiku!: ClaudeModule['queryHaiku']
+let queryModelWithStreaming!: ClaudeModule['queryModelWithStreaming']
+if (!runInProviderIsolatedChild) {
+  ;({ executeNonStreamingRequest, queryHaiku, queryModelWithStreaming } =
+    await import(
+      `../claude.js?attributionReal=${Date.now()}-${Math.random()}`
+    ))
+}
+
+const envKeys = [
+  'AIMLAPI_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_FIRST_PARTY_PROXY_HOSTS',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'OPENCLAUDE_ALWAYS_ENABLE_EFFORT',
+  'ANTHROPIC_UNIX_SOCKET',
+  'OPENCLAUDE_ATTRIBUTION_HEADER',
+  'OPENCLAUDE_ENTRYPOINT',
+  'OPENCLAUDE_OAUTH_TOKEN',
+  'OPENCLAUDE_REMOTE',
+  'OPENCLAUDE_TEST_FIXTURES_ROOT',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_FOUNDRY',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_USE_MISTRAL',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_DISABLE_NONSTREAMING_FALLBACK',
+  'OPENCLAUDE_DISABLE_STREAM_WATCHDOG',
+  'OPENCLAUDE_FEATURE_FLAGS_FILE',
+  'OPENCLAUDE_STREAM_IDLE_TIMEOUT_MS',
+  'CODEX_ACCOUNT_ID',
+  'CODEX_API_KEY',
+  'GEMINI_API_KEY',
+  'GITHUB_TOKEN',
+  'LONGCAT_API_KEY',
+  'MINIMAX_API_KEY',
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENAI_MODEL',
+  'OPENCLAUDE_CONFIG_DIR',
+  'OPENCLAUDE_INTERRUPT_TRACE',
+  'OPENCLAUDE_MAX_RETRIES',
+  'VCR_RECORD',
+] as const
+const originalEnv = { ...process.env }
+const originalFetch = globalThis.fetch
+const hadSavedMacro = Object.hasOwn(globalThis, 'MACRO')
+const savedMacro = (globalThis as Record<string, unknown>).MACRO
+const originalNodeEnv = process.env.NODE_ENV
+let fixturesRoot: string | undefined
+const unexpectedInterruptionTraces: ReturnType<
+  typeof __getInterruptionTraceSnapshotForTests
+>[] = []
+
+type FetchOverride = NonNullable<Options['fetchOverride']>
+type LifecycleSnapshot = ReturnType<QueryLifecycleOperationTracker['snapshot']>
+const TEST_STREAM_IDLE_TIMEOUT_MS = 25
+const STREAM_IDLE_RECOVERY_ASSERTION_MS = 1_000
+const STALLING_STREAM_CLEANUP_MS = 2_000
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      'request-id': `req-${status}`,
+    },
+  })
+}
+
+function makeErrorResponse(status: number, message: string): Response {
+  return makeJsonResponse(
+    {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        message,
+      },
+    },
+    status,
+  )
+}
+
+function makeBetaMessage(): BetaMessage {
+  return {
+    id: 'msg-lifecycle-test',
+    type: 'message',
+    role: 'assistant',
+    model: 'claude-lifecycle-test',
+    content: [],
+    container: null,
+    context_management: null,
+    diagnostics: null,
+    stop_details: null,
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: {
+      ...EMPTY_USAGE,
+      input_tokens: 1,
+      output_tokens: 1,
+    },
+  }
+}
+
+function makeOpenAIChatCompletionResponse(): Response {
+  return makeJsonResponse({
+    id: 'chatcmpl-lifecycle-fallback',
+    object: 'chat.completion',
+    created: 1_771_264_800,
+    model: 'gpt-override',
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: 'fallback ok',
+        },
+        finish_reason: 'stop',
+      },
+    ],
+    usage: {
+      prompt_tokens: 1,
+      completion_tokens: 1,
+      total_tokens: 2,
+    },
+  })
+}
+
+function makeOpenAIStreamChunk(
+  delta: Record<string, unknown>,
+  finishReason: string | null = null,
+): string {
+  return `data: ${JSON.stringify({
+    id: 'chatcmpl-lifecycle-stream',
+    object: 'chat.completion.chunk',
+    created: 1_771_264_800,
+    model: 'glm-5.2',
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  })}\n\n`
+}
+
+function makeOpenAIStreamingResponse(): Response {
+  const encoder = new TextEncoder()
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            makeOpenAIStreamChunk({ role: 'assistant', content: 'ok' }),
+          ),
+        )
+        controller.enqueue(encoder.encode(makeOpenAIStreamChunk({}, 'stop')))
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+        controller.close()
+      },
+    }),
+    { headers: { 'content-type': 'text/event-stream' } },
+  )
+}
+
+function makeAnthropicStreamingResponse(): Response {
+  const events = [
+    {
+      event: 'message_start',
+      data: { type: 'message_start', message: makeBetaMessage() },
+    },
+    {
+      event: 'content_block_start',
+      data: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: '' },
+      },
+    },
+    {
+      event: 'content_block_delta',
+      data: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'ok' },
+      },
+    },
+    {
+      event: 'content_block_stop',
+      data: { type: 'content_block_stop', index: 0 },
+    },
+    {
+      event: 'message_delta',
+      data: {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+    },
+    { event: 'message_stop', data: { type: 'message_stop' } },
+  ]
+  const body = events
+    .map(event => `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`)
+    .join('')
+  return new Response(body, {
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+function makeStallingOpenAIStreamResponse(
+  onCancel?: (reason: unknown) => void,
+): Response {
+  const encoder = new TextEncoder()
+  let closeTimer: ReturnType<typeof setTimeout> | undefined
+
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            makeOpenAIStreamChunk({ role: 'assistant', content: 'partial' }),
+          ),
+        )
+        // Bounded cleanup for current/baseline behavior: the idle-timeout
+        // assertions should fail before this close fires.
+        closeTimer = setTimeout(() => {
+          try {
+            controller.close()
+          } catch {
+            // stream may already be cancelled by the idle timeout path
+          }
+        }, STALLING_STREAM_CLEANUP_MS)
+      },
+      cancel(reason) {
+        if (closeTimer !== undefined) {
+          clearTimeout(closeTimer)
+        }
+        onCancel?.(reason)
+      },
+    }),
+    {
+      headers: {
+        'content-type': 'text/event-stream',
+      },
+    },
+  )
+}
+
+function makeRoleOnlyStallingOpenAIStreamResponse(
+  onInitialChunk: () => void,
+  onCancel?: (reason: unknown) => void,
+): Response {
+  const encoder = new TextEncoder()
+  let closeTimer: ReturnType<typeof setTimeout> | undefined
+  let sentInitialChunk = false
+
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sentInitialChunk) return
+        sentInitialChunk = true
+        controller.enqueue(
+          encoder.encode(makeOpenAIStreamChunk({ role: 'assistant' })),
+        )
+        onInitialChunk()
+        closeTimer = setTimeout(() => {
+          try {
+            controller.close()
+          } catch {
+            // stream may already be cancelled by the abort path
+          }
+        }, 500)
+      },
+      cancel(reason) {
+        if (closeTimer !== undefined) {
+          clearTimeout(closeTimer)
+        }
+        onCancel?.(reason)
+      },
+    }),
+    {
+      headers: {
+        'content-type': 'text/event-stream',
+      },
+    },
+  )
+}
+
+function parseRequestBody(init: RequestInit | undefined): Record<string, unknown> {
+  if (typeof init?.body !== 'string') return {}
+  const parsed = JSON.parse(init.body) as unknown
+  return parsed && typeof parsed === 'object'
+    ? (parsed as Record<string, unknown>)
+    : {}
+}
+
+async function drainGenerator<T>(
+  generator: AsyncGenerator<unknown, T>,
+): Promise<T> {
+  while (true) {
+    const result = await generator.next()
+    if (result.done) return result.value
+  }
+}
+
+function makeParams(context: { model: string }): BetaMessageStreamParams {
+  return {
+    model: context.model,
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'hello' }],
+  } as BetaMessageStreamParams
+}
+
+function makeOptions(
+  queryLifecycle: QueryLifecycleOperationTracker,
+): Options {
+  return {
+    getToolPermissionContext: async () => getEmptyToolPermissionContext(),
+    model: 'claude-lifecycle-test',
+    isNonInteractiveSession: false,
+    querySource: 'sdk',
+    agents: [],
+    hasAppendSystemPrompt: false,
+    mcpTools: [],
+    queryLifecycle,
+  }
+}
+
+async function capturePrimaryRequest({
+  model = 'claude-lifecycle-test',
+  systemPrompt = asSystemPrompt(['stable system prompt']),
+}: {
+  model?: string
+  systemPrompt?: ReturnType<typeof asSystemPrompt>
+} = {}): Promise<{ system: unknown[]; headers: Headers }> {
+  const queryLifecycle = new QueryLifecycleOperationTracker()
+  let requestBody: Record<string, unknown> | undefined
+  let requestHeaders: Headers | undefined
+  const fetchOverride: FetchOverride = async (_input, init) => {
+    requestBody = parseRequestBody(init)
+    requestHeaders = new Headers(init?.headers)
+    return makeErrorResponse(400, 'captured request')
+  }
+
+  const generator = queryModelWithStreaming({
+    messages: [
+      {
+        type: 'user',
+        uuid: '00000000-0000-0000-0000-000000000009',
+        timestamp: '2026-08-21T00:00:00.000Z',
+        message: { role: 'user', content: 'hello' },
+      } as Message,
+    ],
+    systemPrompt,
+    thinkingConfig: { type: 'disabled' },
+    tools: [],
+    signal: new AbortController().signal,
+    options: {
+      ...makeOptions(queryLifecycle),
+      model,
+      fetchOverride,
+    },
+  })
+
+  await generator.next()
+  await generator.return(undefined)
+
+  if (!Array.isArray(requestBody?.system)) {
+    throw new Error('expected captured Anthropic system blocks')
+  }
+  if (!requestHeaders) {
+    throw new Error('expected captured Anthropic request headers')
+  }
+  return { system: requestBody.system, headers: requestHeaders }
+}
+
+async function capturePrimarySystemBlocks(options: {
+  model?: string
+  systemPrompt?: ReturnType<typeof asSystemPrompt>
+} = {}): Promise<unknown[]> {
+  return (await capturePrimaryRequest(options)).system
+}
+
+function systemBlockTexts(blocks: unknown[]): string[] {
+  return blocks.flatMap(block => {
+    if (
+      typeof block === 'object' &&
+      block !== null &&
+      typeof (block as { text?: unknown }).text === 'string'
+    ) {
+      return [(block as { text: string }).text]
+    }
+    return []
+  })
+}
+
+function setTestMacro(): void {
+  ;(globalThis as Record<string, unknown>).MACRO = {
+    VERSION: '0.0.0-test',
+    DISPLAY_VERSION: '0.0.0-test',
+    BUILD_TIME: 'test',
+    ISSUES_EXPLAINER: 'test',
+    PACKAGE_URL: 'test',
+    NATIVE_PACKAGE_URL: undefined,
+  }
+}
+
+function setClientTestEnv(): void {
+  setTestMacro()
+  fixturesRoot = mkdtempSync(join(tmpdir(), 'claude-lifecycle-vcr-'))
+  for (const key of envKeys) {
+    delete process.env[key]
+  }
+  process.env.ANTHROPIC_API_KEY = 'sk-test-lifecycle'
+  process.env.OPENCLAUDE_CONFIG_DIR = fixturesRoot
+  process.env.OPENCLAUDE_TEST_FIXTURES_ROOT = fixturesRoot
+  process.env.OPENCLAUDE_FEATURE_FLAGS_FILE = join(
+    fixturesRoot,
+    'feature-flags.json',
+  )
+  process.env.VCR_RECORD = '1'
+  resetGrowthBook()
+}
+
+function setIgnoredApiKeyHelper(): void {
+  delete process.env.ANTHROPIC_API_KEY
+  setFlagSettingsPath(undefined)
+  setFlagSettingsInline({ apiKeyHelper: 'ignored-test-helper' })
+  setAllowedSettingSources(['flagSettings'])
+  resetSettingsCache()
+  enableConfigs()
+  process.env.NODE_ENV = 'development'
+}
+
+beforeEach(async () => {
+  await acquireSharedMutationLock('claude.lifecycle.test.ts')
+  resetModelStringsForTestingOnly()
+  setFlagSettingsPath(undefined)
+  setFlagSettingsInline(null)
+  setAllowedSettingSources([...SETTING_SOURCES])
+  resetSettingsCache()
+})
+
+afterEach(async () => {
+  let flushTimeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    // Match graceful shutdown's budget so a stuck append cannot hold the lock.
+    await Promise.race([
+      __waitForInterruptionTraceFlushForTests(),
+      new Promise<void>(resolve => {
+        flushTimeout = setTimeout(resolve, 500)
+      }),
+    ])
+    // Only cases that enabled tracing may leave entries before cleanup.
+    if (!isInterruptionTraceEnabled()) {
+      const trace = __getInterruptionTraceSnapshotForTests()
+      if (trace.length > 0) unexpectedInterruptionTraces.push(trace)
+    }
+    __resetInterruptionTraceForTests()
+    for (const key of envKeys) {
+      if (originalEnv[key] === undefined) {
+        delete process.env[key]
+      } else {
+        process.env[key] = originalEnv[key]
+      }
+    }
+    if (hadSavedMacro) {
+      ;(globalThis as Record<string, unknown>).MACRO = savedMacro
+    } else {
+      delete (globalThis as Record<string, unknown>).MACRO
+    }
+    globalThis.fetch = originalFetch
+    if (originalNodeEnv === undefined) {
+      delete process.env.NODE_ENV
+    } else {
+      process.env.NODE_ENV = originalNodeEnv
+    }
+    setFlagSettingsPath(undefined)
+    setFlagSettingsInline(null)
+    setAllowedSettingSources([...SETTING_SOURCES])
+    resetModelStringsForTestingOnly()
+    resetSettingsCache()
+    resetGrowthBook()
+    if (fixturesRoot) {
+      rmSync(fixturesRoot, { force: true, recursive: true })
+      fixturesRoot = undefined
+    }
+  } finally {
+    if (flushTimeout !== undefined) clearTimeout(flushTimeout)
+    releaseSharedMutationLock()
+  }
+})
+
+afterAll(() => {
+  expect(unexpectedInterruptionTraces).toEqual([])
+})
+
+if (runInProviderIsolatedChild) {
+  test('runs Claude lifecycle cases with the real provider module', async () => {
+    await runTestFileWithRealProviders(import.meta.path)
+  }, { timeout: REAL_PROVIDER_TEST_TIMEOUT_MS + 5_000 })
+}
+
+const describeLifecycle = runInProviderIsolatedChild
+  ? describe.skip
+  : describe
+
+describeLifecycle('Claude API lifecycle tracking', () => {
+  test('checks provider-request ownership immediately before dispatch', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    const events: string[] = []
+    let permissionContextReads = 0
+    const fetchOverride: FetchOverride = async () => {
+      events.push('fetch')
+      return makeJsonResponse(makeBetaMessage())
+    }
+
+    const generator = queryModelWithStreaming({
+      messages: [
+        {
+          type: 'user',
+          uuid: '00000000-0000-0000-0000-000000000001',
+          timestamp: '2026-06-17T00:00:00.000Z',
+          message: { role: 'user', content: 'hello' },
+        } as Message,
+      ],
+      systemPrompt: asSystemPrompt([]),
+      thinkingConfig: { type: 'disabled' },
+      tools: [],
+      signal: new AbortController().signal,
+      options: {
+        ...makeOptions(queryLifecycle),
+        fetchOverride,
+        getToolPermissionContext: async () => {
+          permissionContextReads++
+          return getEmptyToolPermissionContext()
+        },
+        onProviderRequestStart: () => {
+          events.push('ownership-check')
+          return false
+        },
+      },
+    })
+
+    expect(await drainGenerator(generator)).toBeUndefined()
+    expect(events).toEqual(['ownership-check'])
+    expect(permissionContextReads).toBe(0)
+  })
+
+  test('preserves provider override and query source during 404 non-streaming fallback', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    process.env.OPENCLAUDE_INTERRUPT_TRACE = '1'
+    __resetInterruptionTraceForTests()
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    const providerBaseURL = 'https://provider.example/v1'
+    const requests: {
+      authorization: string | null
+      snapshot: LifecycleSnapshot
+      stream: unknown
+      url: string
+    }[] = []
+
+    globalThis.fetch = (async (input, init) => {
+      const body = parseRequestBody(init)
+      requests.push({
+        authorization: new Headers(init?.headers).get('authorization'),
+        snapshot: queryLifecycle.snapshot(),
+        stream: body.stream,
+        url: input instanceof Request ? input.url : String(input),
+      })
+
+      if (body.stream === true) {
+        return makeErrorResponse(404, 'streaming unavailable')
+      }
+
+      return makeOpenAIChatCompletionResponse()
+    }) as typeof fetch
+
+    const messages: unknown[] = []
+    const generator = queryModelWithStreaming({
+      messages: [
+        {
+          type: 'user',
+          uuid: '00000000-0000-0000-0000-000000000002',
+          timestamp: '2026-06-17T00:00:00.000Z',
+          message: { role: 'user', content: 'hello' },
+        } as Message,
+      ],
+      systemPrompt: asSystemPrompt([]),
+      thinkingConfig: { type: 'disabled' },
+      tools: [],
+      signal: new AbortController().signal,
+      options: {
+        ...makeOptions(queryLifecycle),
+        providerOverride: {
+          model: 'gpt-override',
+          baseURL: providerBaseURL,
+          apiKey: 'provider-test-key',
+        },
+      },
+    })
+
+    for await (const message of generator) {
+      messages.push(message)
+      if (
+        typeof message === 'object' &&
+        message !== null &&
+        (message as { type?: unknown }).type === 'assistant'
+      ) {
+        break
+      }
+    }
+
+    const streamingRequest = requests.find(request => request.stream === true)
+    const fallbackRequest = requests.find(request => request.stream === false)
+
+    expect(
+      messages.some(
+        message =>
+          typeof message === 'object' &&
+          message !== null &&
+          (message as { type?: unknown }).type === 'assistant',
+      ),
+    ).toBe(true)
+    expect(streamingRequest?.url.startsWith(providerBaseURL)).toBe(true)
+    expect(fallbackRequest?.url.startsWith(providerBaseURL)).toBe(true)
+    expect(fallbackRequest?.authorization).toBe('Bearer provider-test-key')
+    expect(fallbackRequest?.snapshot.apiCalls).toHaveLength(1)
+    expect(fallbackRequest?.snapshot.apiCalls[0]).toMatchObject({
+      querySource: 'sdk',
+    })
+    expect(queryLifecycle.snapshot().apiCalls).toEqual([])
+    const trace = __getInterruptionTraceSnapshotForTests()
+    const creationError = trace.find(
+      entry =>
+        entry.event === 'claude_stream.error' &&
+        entry.phase === 'stream_creation',
+    )
+    const fallbackStarted = trace.find(
+      entry => entry.event === 'claude_stream.fallback_started',
+    )
+    const fallbackSettled = trace.find(
+      entry => entry.event === 'claude_stream.fallback_settled',
+    )
+    expect(creationError).toBeDefined()
+    expect(fallbackStarted).toMatchObject({
+      trigger: '404_stream_creation',
+      causalEventId: creationError?.eventId,
+    })
+    expect(fallbackSettled).toMatchObject({
+      outcome: 'completed',
+      causalEventId: fallbackStarted?.eventId,
+    })
+  })
+
+  test('parent abort during OpenAI-compatible stream does not start non-streaming fallback', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    process.env.OPENCLAUDE_STREAM_IDLE_TIMEOUT_MS = '1000'
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    const parent = new AbortController()
+    let fallbackRequests = 0
+    let fallbackNotifications = 0
+    let streamCancelled = false
+    const messages: unknown[] = []
+    let resolveStreamingRequestStarted!: () => void
+    const streamingRequestStarted = new Promise<void>(resolve => {
+      resolveStreamingRequestStarted = resolve
+    })
+    let resolveInitialStreamChunk!: () => void
+    const initialStreamChunk = new Promise<void>(resolve => {
+      resolveInitialStreamChunk = resolve
+    })
+
+    globalThis.fetch = (async (_input, init) => {
+      const body = parseRequestBody(init)
+      if (body.stream === true) {
+        resolveStreamingRequestStarted()
+        return makeRoleOnlyStallingOpenAIStreamResponse(
+          resolveInitialStreamChunk,
+          () => {
+            streamCancelled = true
+          },
+        )
+      }
+      fallbackRequests++
+      return makeOpenAIChatCompletionResponse()
+    }) as typeof fetch
+
+    let drainError: unknown
+    const drain = (async () => {
+      try {
+        const generator = queryModelWithStreaming({
+          messages: [
+            {
+              type: 'user',
+              uuid: '00000000-0000-0000-0000-000000000006',
+              timestamp: '2026-06-17T00:00:00.000Z',
+              message: { role: 'user', content: 'hello' },
+            } as Message,
+          ],
+          systemPrompt: asSystemPrompt([]),
+          thinkingConfig: { type: 'disabled' },
+          tools: [],
+          signal: parent.signal,
+          options: {
+            ...makeOptions(queryLifecycle),
+            providerOverride: {
+              model: 'glm-5.2',
+              baseURL: 'https://provider.example/v1',
+              apiKey: 'provider-test-key',
+            },
+            onStreamingFallback: () => {
+              fallbackNotifications++
+            },
+          },
+        })
+
+        for await (const message of generator) {
+          messages.push(message)
+        }
+      } catch (error) {
+        drainError = error
+      }
+    })()
+
+    await streamingRequestStarted
+    await initialStreamChunk
+    await Promise.resolve()
+    parent.abort()
+
+    await drain
+
+    expect(drainError).toBeUndefined()
+    expect(fallbackRequests).toBe(0)
+    expect(fallbackNotifications).toBe(0)
+    expect(streamCancelled).toBe(true)
+    expect(
+      messages.some(
+        message =>
+          typeof message === 'object' &&
+          message !== null &&
+          (message as { type?: unknown }).type === 'assistant',
+      ),
+    ).toBe(false)
+  })
+
+  test('stream idle timeout respects disabled non-streaming fallback guard', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_INTERRUPT_TRACE = '1'
+    __resetInterruptionTraceForTests()
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    process.env.OPENCLAUDE_STREAM_IDLE_TIMEOUT_MS = String(TEST_STREAM_IDLE_TIMEOUT_MS)
+    process.env.OPENCLAUDE_DISABLE_NONSTREAMING_FALLBACK = '1'
+    process.env.OPENCLAUDE_DISABLE_STREAM_WATCHDOG = '1'
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    const parent = new AbortController()
+    let fallbackRequests = 0
+    const messages: unknown[] = []
+    const startedAt = Date.now()
+
+    globalThis.fetch = (async (_input, init) => {
+      const body = parseRequestBody(init)
+      if (body.stream === true) {
+        return makeStallingOpenAIStreamResponse()
+      }
+      fallbackRequests++
+      return makeOpenAIChatCompletionResponse()
+    }) as typeof fetch
+
+    let drainError: unknown
+    const drain = (async () => {
+      try {
+        const generator = queryModelWithStreaming({
+          messages: [
+            {
+              type: 'user',
+              uuid: '00000000-0000-0000-0000-000000000007',
+              timestamp: '2026-06-17T00:00:00.000Z',
+              message: { role: 'user', content: 'hello' },
+            } as Message,
+          ],
+          systemPrompt: asSystemPrompt([]),
+          thinkingConfig: { type: 'disabled' },
+          tools: [],
+          signal: parent.signal,
+          options: {
+            ...makeOptions(queryLifecycle),
+            providerOverride: {
+              model: 'glm-5.2',
+              baseURL: 'https://provider.example/v1',
+              apiKey: 'provider-test-key',
+            },
+          },
+        })
+
+        for await (const message of generator) {
+          messages.push(message)
+        }
+      } catch (error) {
+        drainError = error
+      }
+    })()
+
+    await drain
+    expect(Date.now() - startedAt).toBeLessThan(
+      TEST_STREAM_IDLE_TIMEOUT_MS + STREAM_IDLE_RECOVERY_ASSERTION_MS,
+    )
+
+    expect(drainError).toBeUndefined()
+    expect(fallbackRequests).toBe(0)
+    expect(
+      messages.some(
+        message =>
+          typeof message === 'object' &&
+          message !== null &&
+          (message as { type?: unknown }).type === 'assistant' &&
+          JSON.stringify((message as { message?: { content?: unknown } }).message?.content).includes('Stream idle timeout'),
+      ),
+    ).toBe(true)
+    const trace = __getInterruptionTraceSnapshotForTests()
+    const providerIdle = trace.find(
+      entry =>
+        entry.event === 'provider_stream.idle_timeout' &&
+        entry.transport === 'openai_chat_completions',
+    )
+    const claudeError = trace.find(
+      entry => entry.event === 'claude_stream.error',
+    )
+    expect(providerIdle).toBeDefined()
+    expect(claudeError?.causalEventId).toBe(providerIdle?.eventId)
+  })
+
+  test('non-streaming fallback checks ownership before dispatch', async () => {
+    setClientTestEnv()
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    let fetchCalls = 0
+    const fetchOverride: FetchOverride = async () => {
+      fetchCalls++
+      return makeJsonResponse(makeBetaMessage())
+    }
+
+    const result = await drainGenerator(
+      executeNonStreamingRequest(
+        { model: 'claude-lifecycle-test', source: 'sdk', fetchOverride },
+        {
+          model: 'claude-lifecycle-test',
+          thinkingConfig: { type: 'disabled' },
+          signal: new AbortController().signal,
+          querySource: 'sdk',
+        },
+        makeParams,
+        () => {},
+        () => {},
+        null,
+        queryLifecycle,
+        () => false,
+      ),
+    )
+
+    expect(result).toBeNull()
+    expect(fetchCalls).toBe(0)
+    expect(queryLifecycle.snapshot().apiCalls).toEqual([])
+  })
+})

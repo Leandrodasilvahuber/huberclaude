@@ -10,7 +10,7 @@ import { MCPRemoteServerMenu } from '../../components/mcp/MCPRemoteServerMenu.js
 import { MCPStdioServerMenu } from '../../components/mcp/MCPStdioServerMenu.js';
 import { MCPToolDetailView } from '../../components/mcp/MCPToolDetailView.js';
 import { MCPToolListView } from '../../components/mcp/MCPToolListView.js';
-import type { ClaudeAIServerInfo, HTTPServerInfo, SSEServerInfo, StdioServerInfo } from '../../components/mcp/types.js';
+import type { HTTPServerInfo, SSEServerInfo, StdioServerInfo } from '../../components/mcp/types.js';
 import { SearchBox } from '../../components/SearchBox.js';
 import { useSearchInput } from '../../hooks/useSearchInput.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
@@ -19,7 +19,7 @@ import { Box, Text, useInput, useTerminalFocus } from '../../ink.js';
 import { useKeybinding, useKeybindings } from '../../keybindings/useKeybinding.js';
 import { getBuiltinPluginDefinition } from '../../plugins/builtinPlugins.js';
 import { useMcpToggleEnabled } from '../../services/mcp/MCPConnectionManager.js';
-import type { MCPServerConnection, McpClaudeAIProxyServerConfig, McpHTTPServerConfig, McpSSEServerConfig, McpStdioServerConfig } from '../../services/mcp/types.js';
+import type { MCPServerConnection, McpHTTPServerConfig, McpSSEServerConfig, McpStdioServerConfig } from '../../services/mcp/types.js';
 import { filterToolsByServer } from '../../services/mcp/utils.js';
 import { disablePluginOp, enablePluginOp, getPluginInstallationFromV2, isInstallableScope, isPluginEnabledAtProjectScope, uninstallPluginOp, updatePluginOp } from '../../services/plugins/pluginOperations.js';
 import { useAppState } from '../../state/AppState.js';
@@ -2007,17 +2007,7 @@ export function ManagePlugins({
         config: client_3.config as McpHTTPServerConfig
       };
       return <MCPRemoteServerMenu server={server_1} serverToolsCount={serverToolsCount} onViewTools={handleMcpViewTools} onCancel={handleMcpCancel} onComplete={handleMcpComplete} borderless />;
-    } else if (configType === 'claudeai-proxy') {
-      const server_2: ClaudeAIServerInfo = {
-        name: client_3.name,
-        client: client_3,
-        scope: scope_5,
-        transport: 'claudeai-proxy',
-        isAuthenticated: undefined,
-        config: client_3.config as McpClaudeAIProxyServerConfig
-      };
-      return <MCPRemoteServerMenu server={server_2} serverToolsCount={serverToolsCount} onViewTools={handleMcpViewTools} onCancel={handleMcpCancel} onComplete={handleMcpComplete} borderless />;
-    }
+    } else {}
 
     // Fallback - shouldn't happen but handle gracefully
     setViewState('plugin-list');
@@ -2031,7 +2021,7 @@ export function ManagePlugins({
     const configType_0 = client_4.config.type;
 
     // Build ServerInfo for MCPToolListView
-    let server_3: StdioServerInfo | SSEServerInfo | HTTPServerInfo | ClaudeAIServerInfo;
+    let server_3: StdioServerInfo | SSEServerInfo | HTTPServerInfo;
     if (configType_0 === 'stdio') {
       server_3 = {
         name: client_4.name,
@@ -2049,7 +2039,7 @@ export function ManagePlugins({
         isAuthenticated: undefined,
         config: client_4.config as McpSSEServerConfig
       };
-    } else if (configType_0 === 'http') {
+    } else {
       server_3 = {
         name: client_4.name,
         client: client_4,
@@ -2057,15 +2047,6 @@ export function ManagePlugins({
         transport: 'http',
         isAuthenticated: undefined,
         config: client_4.config as McpHTTPServerConfig
-      };
-    } else {
-      server_3 = {
-        name: client_4.name,
-        client: client_4,
-        scope: scope_6,
-        transport: 'claudeai-proxy',
-        isAuthenticated: undefined,
-        config: client_4.config as McpClaudeAIProxyServerConfig
       };
     }
     return <MCPToolListView server={server_3} onSelectTool={(tool: Tool) => {
@@ -2090,7 +2071,7 @@ export function ManagePlugins({
     const configType_1 = client_5.config.type;
 
     // Build ServerInfo for MCPToolDetailView
-    let server_4: StdioServerInfo | SSEServerInfo | HTTPServerInfo | ClaudeAIServerInfo;
+    let server_4: StdioServerInfo | SSEServerInfo | HTTPServerInfo;
     if (configType_1 === 'stdio') {
       server_4 = {
         name: client_5.name,
@@ -2108,7 +2089,7 @@ export function ManagePlugins({
         isAuthenticated: undefined,
         config: client_5.config as McpSSEServerConfig
       };
-    } else if (configType_1 === 'http') {
+    } else {
       server_4 = {
         name: client_5.name,
         client: client_5,
@@ -2116,15 +2097,6 @@ export function ManagePlugins({
         transport: 'http',
         isAuthenticated: undefined,
         config: client_5.config as McpHTTPServerConfig
-      };
-    } else {
-      server_4 = {
-        name: client_5.name,
-        client: client_5,
-        scope: scope_7,
-        transport: 'claudeai-proxy',
-        isAuthenticated: undefined,
-        config: client_5.config as McpClaudeAIProxyServerConfig
       };
     }
     return <MCPToolDetailView tool={tool_0} server={server_4} onBack={() => setViewState({

@@ -45,7 +45,7 @@ export const SEARCH_BACKENDS: readonly SearchBackendOption[] = [
   {
     mode: 'auto',
     label: 'Auto (recommended)',
-    description: 'Exa first, then any backend you configured, then free fallbacks',
+    description: 'Exa first, then configured auto backends, then free fallbacks',
   },
   {
     mode: 'exa',
@@ -53,6 +53,20 @@ export const SEARCH_BACKENDS: readonly SearchBackendOption[] = [
     keyEnv: 'EXA_API_KEY',
     keyOptional: true,
     description: 'Exa only — free tier without a key, higher limits with one',
+  },
+  {
+    mode: 'anysearch',
+    label: 'AnySearch',
+    keyEnv: 'ANYSEARCH_API_KEY',
+    keyOptional: true,
+    description: 'AnySearch only — anonymous access without a key, higher limits with one',
+  },
+  {
+    mode: 'keenable',
+    label: 'Keenable',
+    keyEnv: 'KEENABLE_API_KEY',
+    keyOptional: true,
+    description: 'Keenable only — keyless access without a key, higher limits with one',
   },
   { mode: 'tavily', label: 'Tavily', keyEnv: 'TAVILY_API_KEY', description: 'Tavily only' },
   {
@@ -68,34 +82,21 @@ export const SEARCH_BACKENDS: readonly SearchBackendOption[] = [
   { mode: 'mojeek', label: 'Mojeek', keyEnv: 'MOJEEK_API_KEY', description: 'Mojeek only' },
   { mode: 'bing', label: 'Bing', keyEnv: 'BING_API_KEY', description: 'Bing only' },
   {
-    mode: 'ollama',
-    label: 'Ollama',
-    keyEnv: 'OLLAMA_API_KEY',
-    keyOptional: true,
-    description: 'Active Ollama route, or hosted Ollama with an API key',
-  },
-  {
     mode: 'ddg',
     label: 'DuckDuckGo',
     description: 'No key needed; scraped and heavily rate-limited',
-  },
-  {
-    mode: 'native',
-    label: 'Built-in search',
-    description: "The model provider's own search (Anthropic, Vertex, Foundry, Codex)",
   },
 ]
 
 const BACKEND_ALIASES: Record<string, ProviderMode> = {
   duckduckgo: 'ddg',
-  builtin: 'native',
-  'built-in': 'native',
 }
 
 const BACKEND_DISPLAY_NAMES: Record<string, string> = {
   exa: 'Exa (API key)',
   'exa-free': 'Exa free tier',
-  ollama: 'Ollama',
+  anysearch: 'AnySearch',
+  keenable: 'Keenable',
   firecrawl: 'Firecrawl',
   tavily: 'Tavily',
   you: 'You.com',
@@ -129,23 +130,17 @@ export function hasApiKey(option: SearchBackendOption): boolean {
 
 /** True when selecting this backend would work with the current env. */
 export function isBackendReady(option: SearchBackendOption): boolean {
-  if (option.mode === 'auto' || option.mode === 'native') return true
+  if (option.mode === 'auto') return true
   return getProviderChain(option.mode)[0]?.isConfigured() ?? false
 }
 
 /**
  * A backend that cannot run until it gets an API key — keyed-only backends
  * without one, and key-optional ones whose keyless path is unavailable (Exa
- * with EXA_FREE_TIER=0, Ollama without an active Ollama route).
+ * with EXA_FREE_TIER=0).
  */
 export function needsApiKey(option: SearchBackendOption): boolean {
   return Boolean(option.keyEnv) && !isBackendReady(option)
-}
-
-/** True when built-in search handles searches instead of the adapters. */
-function usesBuiltInSearch(nativeSearchAvailable: boolean): boolean {
-  const mode = getProviderMode()
-  return mode === 'native' || (mode === 'auto' && nativeSearchAvailable)
 }
 
 // ---------------------------------------------------------------------------
@@ -227,25 +222,11 @@ export function parseSearchArgs(args: string): SearchCommandAction {
 // ---------------------------------------------------------------------------
 
 /**
- * Describe where searches go right now. `nativeSearchAvailable` is whether
- * the active model provider has built-in web search, which auto mode prefers.
+ * Describe where searches go right now.
  */
-export function describeSearchStatus(nativeSearchAvailable: boolean): string {
+export function describeSearchStatus(): string {
   const mode = getProviderMode()
   const lines = [`Web search: ${mode}`]
-
-  if (usesBuiltInSearch(nativeSearchAvailable)) {
-    if (!nativeSearchAvailable) {
-      lines.push(
-        'This model provider has no built-in web search, so searches are unavailable.',
-        'Run /search auto to use Exa.',
-      )
-      return lines.join('\n')
-    }
-    lines.push("Searches go to: the model provider's built-in web search")
-    if (mode === 'auto') lines.push('Run /search exa to use Exa instead.')
-    return lines.join('\n')
-  }
 
   const chain = getProviderChain(mode)
   const [first, ...fallbacks] = chain
@@ -368,7 +349,6 @@ function saveFailure(err: unknown): string {
 export function applySearchSelection(
   option: SearchBackendOption,
   apiKey: string | undefined,
-  nativeSearchAvailable: boolean,
   store: SearchEnvStore = globalConfigSearchEnvStore,
 ): string {
   const set: Record<string, string> = { WEB_SEARCH_PROVIDER: option.mode }
@@ -391,12 +371,6 @@ export function applySearchSelection(
   if (option.mode === 'exa' && !hasApiKey(option)) {
     lines.push('Using the Exa free tier — add a key for higher limits with /search key exa.')
   }
-  if (option.mode === 'auto' && nativeSearchAvailable) {
-    lines.push('This model provider has built-in web search, which auto mode uses first.')
-  }
-  if (option.mode === 'native' && !nativeSearchAvailable) {
-    lines.push('This model provider has no built-in web search — searches will be unavailable.')
-  }
   return lines.join('\n')
 }
 
@@ -404,7 +378,6 @@ export function applySearchSelection(
 export function saveSearchApiKey(
   option: SearchBackendOption,
   apiKey: string,
-  nativeSearchAvailable: boolean,
   store: SearchEnvStore = globalConfigSearchEnvStore,
 ): string {
   if (!option.keyEnv) return `${option.label} does not take an API key.`
@@ -421,9 +394,7 @@ export function saveSearchApiKey(
   }
   const saved = `Saved ${option.keyEnv}.`
   let next: string
-  if (usesBuiltInSearch(nativeSearchAvailable)) {
-    next = `Searches still use the model provider's built-in web search — run /search ${option.mode} to use ${option.label}.`
-  } else if (getProviderMode() === option.mode) {
+  if (getProviderMode() === option.mode) {
     next = `${option.label} now uses your key.`
   } else if (option.mode === 'exa' && getProviderMode() === 'auto') {
     next = 'Exa now runs with your key.'
@@ -475,23 +446,9 @@ export function removeSearchApiKey(
  */
 export async function runSearchTest(
   query: string,
-  nativeSearchAvailable: boolean,
   run: (input: SearchInput, signal?: AbortSignal) => Promise<ProviderOutput> = runSearch,
   signal?: AbortSignal,
 ): Promise<string> {
-  if (usesBuiltInSearch(nativeSearchAvailable)) {
-    if (!nativeSearchAvailable) {
-      return (
-        'Web search is set to the built-in search, but this model provider has none — ' +
-        'searches are unavailable. Run /search auto to use Exa.'
-      )
-    }
-    return (
-      "Searches use the model provider's built-in web search, which /search test cannot run. " +
-      'Ask for a web search in chat to check it, or run /search exa to switch to Exa.'
-    )
-  }
-
   try {
     const output = await run({ query }, signal)
     const backend = displayBackendName(output.providerName)

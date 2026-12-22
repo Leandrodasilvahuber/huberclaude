@@ -8,10 +8,6 @@ import { getOriginalCwd, getSessionTrustAccepted } from '../bootstrap/state.js'
 import { getAutoMemEntrypoint } from '../memdir/paths.js'
 import { logEvent } from '../services/analytics/index.js'
 import type { McpServerConfig } from '../services/mcp/types.js'
-import type {
-  BillingType,
-  ReferralEligibilityResponse,
-} from '../services/oauth/types.js'
 import { getCwd } from '../utils/cwd.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { createDeferredWriter } from './deferredConfigWrites.js'
@@ -37,9 +33,6 @@ import { PRIMARY_PROJECT_INSTRUCTION_FILE } from './projectInstructions.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const teamMemPaths = feature('TEAMMEM')
   ? (require('../memdir/teamMemPaths.js') as typeof import('../memdir/teamMemPaths.js'))
-  : null
-const ccrAutoConnect = feature('CCR_AUTO_CONNECT')
-  ? (require('../bridge/bridgeEnabled.js') as typeof import('../bridge/bridgeEnabled.js'))
   : null
 
 /* eslint-enable @typescript-eslint/no-require-imports */
@@ -174,7 +167,7 @@ export type AccountInfo = {
   // Populated by /api/oauth/profile
   displayName?: string
   hasExtraUsageEnabled?: boolean
-  billingType?: BillingType | null
+  billingType?: string | null
   accountCreatedAt?: string
   subscriptionCreatedAt?: string
 }
@@ -194,14 +187,32 @@ export const MAX_MESSAGES_COMPACTION_THRESHOLDS = [
   '500',
   '1000',
 ] as const
+// Presets offered by /config. A hand-edited safe integer string of at least
+// the smallest preset (e.g. '350') is also a valid persisted threshold. Lower
+// values are rejected: compaction keeps a boundary, a summary and recent
+// turns, so a tiny limit would block every request after compaction succeeds.
+const MIN_CUSTOM_MAX_MESSAGES_COMPACTION_THRESHOLD = 100
 export type MaxMessagesCompactionThreshold =
-  (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number]
+  | (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number]
+  | `${number}`
 
 export function isValidMaxMessagesCompactionThreshold(
   value: unknown,
 ): value is MaxMessagesCompactionThreshold {
-  return MAX_MESSAGES_COMPACTION_THRESHOLDS.includes(
-    value as MaxMessagesCompactionThreshold,
+  if (typeof value !== 'string') {
+    return false
+  }
+  if (
+    MAX_MESSAGES_COMPACTION_THRESHOLDS.includes(
+      value as (typeof MAX_MESSAGES_COMPACTION_THRESHOLDS)[number],
+    )
+  ) {
+    return true
+  }
+  return (
+    /^[1-9]\d*$/.test(value) &&
+    Number.isSafeInteger(Number(value)) &&
+    Number(value) >= MIN_CUSTOM_MAX_MESSAGES_COMPACTION_THRESHOLD
   )
 }
 
@@ -227,7 +238,6 @@ export type ProviderProfile = {
   model: string
   apiKey?: string
   apiFormat?: OpenAICompatibleApiFormat
-  azureStyle?: boolean
   authHeader?: string
   authScheme?: OpenAICompatibleAuthScheme
   authHeaderValue?: string
@@ -282,6 +292,7 @@ export type GlobalConfig = {
   }
   primaryApiKey?: string // Primary API key for the user when no environment variable is set, set via oauth (TODO: rename)
   hasAcknowledgedCostThreshold?: boolean
+  hasAcknowledgedCodeMode?: boolean
   hasSeenUndercoverAutoNotice?: boolean // internal-only: whether the one-time auto-undercover explainer has been shown
   hasSeenUltraplanTerms?: boolean // internal-only: whether the one-time CCR terms notice has been shown in the ultraplan launch dialog
   hasResetAutoModeOptInForDefaultOffer?: boolean // internal-only: one-shot migration guard, re-prompts churned auto-mode users
@@ -291,6 +302,7 @@ export type GlobalConfig = {
   bypassPermissionsModeAccepted?: boolean
   hasUsedBackslashReturn?: boolean
   autoCompactEnabled: boolean // Controls whether auto-compact is enabled
+  idleCompaction: boolean // Compact the session automatically after a long idle period (default: on)
   contextCollapseEnabled: boolean // Opt-in: collapse old transcript spans into summaries (lossy; off by default)
   toolHistoryCompressionEnabled: boolean // Compress old tool_result content (shim providers; Anthropic-native only while prompt caching is inactive)
   compactTailTurns?: number // Recent messages preserved verbatim by auto-compact's relevance pruning (default: 3)
@@ -332,7 +344,7 @@ export type GlobalConfig = {
   autoInstallIdeExtension?: boolean // Whether to automatically install IDE extensions when running from within an IDE
 
   // IDE dialogs
-  hasIdeOnboardingBeenShown?: Record<string, boolean> // Map of terminal name to whether IDE onboarding has been shown
+  hasIdeOnboardingBeenShown?: Record<string, boolean>
   ideHintShownCount?: number // Number of times the /ide command hint has been shown
   hasIdeAutoConnectDialogBeenShown?: boolean // Whether the auto-connect IDE dialog has been shown
 
@@ -367,42 +379,6 @@ export type GlobalConfig = {
     string,
     { hasAccess: boolean; hasAccessNotAsDefault?: boolean; timestamp: number }
   >
-
-  // Guest passes eligibility cache per org - key is org ID
-  passesEligibilityCache?: Record<
-    string,
-    ReferralEligibilityResponse & { timestamp: number }
-  >
-
-  // Grove config cache per account - key is account UUID
-  groveConfigCache?: Record<
-    string,
-    { grove_enabled: boolean; timestamp: number }
-  >
-
-  // Guest passes upsell tracking
-  passesUpsellSeenCount?: number // Number of times the guest passes upsell has been shown
-  hasVisitedPasses?: boolean // Whether the user has visited /passes command
-  passesLastSeenRemaining?: number // Last seen remaining_passes count — reset upsell when it increases
-
-  // Overage credit grant upsell tracking (keyed by org UUID — multi-org users).
-  // Inlined shape (not import()) because config.ts is in the SDK build surface
-  // and the SDK bundler can't resolve CLI service modules.
-  overageCreditGrantCache?: Record<
-    string,
-    {
-      info: {
-        available: boolean
-        eligible: boolean
-        granted: boolean
-        amount_minor_units: number | null
-        currency: string | null
-      }
-      timestamp: number
-    }
-  >
-  overageCreditUpsellSeenCount?: number // Number of times the overage credit upsell has been shown
-  hasVisitedExtraUsage?: boolean // Whether the user has visited /extra-usage — hides credit upsells
 
   // Voice mode notice tracking
   voiceNoticeSeenCount?: number // Number of times the voice-mode-available notice has been shown
@@ -443,7 +419,7 @@ export type GlobalConfig = {
   showSpinnerTree?: boolean // Whether to show the teammate spinner tree instead of pills
 
   // First start time tracking
-  firstStartTime?: string // ISO timestamp when Claude Code was first started on this machine
+  firstStartTime?: string // ISO timestamp when HuberClaude was first started on this machine
 
   messageIdleNotifThresholdMs: number // How long the user has to have been idle to get a notification that Claude is done generating
 
@@ -466,8 +442,8 @@ export type GlobalConfig = {
   inputNeededNotifEnabled?: boolean
   agentPushNotifEnabled?: boolean
 
-  // Claude Code usage tracking
-  claudeCodeFirstTokenDate?: string // ISO timestamp of the user's first Claude Code OAuth token
+  // HuberClaude usage tracking
+  claudeCodeFirstTokenDate?: string // ISO timestamp of the user's first HuberClaude OAuth token
 
   // Model switch callout tracking (internal-only)
   modelSwitchCalloutDismissed?: boolean // Whether user chose "Don't show again"
@@ -537,19 +513,22 @@ export type GlobalConfig = {
   // Fullscreen in-app text selection behavior
   copyOnSelect?: boolean // Auto-copy to clipboard on mouse-up (undefined → true; lets cmd+c "work" via no-op)
 
-  // Flicker-free fullscreen mode (equivalent to CLAUDE_CODE_NO_FLICKER=1 env var).
+  // Flicker-free fullscreen mode (equivalent to OPENCLAUDE_NO_FLICKER=1 env var).
   // When true, enables alt-screen + virtualized scroll for all users.
   // Env var still takes precedence: =0 always off, =1 always on.
   flickerFreeMode?: boolean
 
+  // Focus view: in fullscreen, show only the latest prompt, a tool summary and
+  // the final response. Toggled by /focus or /config. undefined reads as off.
+  focusView?: boolean
+
+  // Mouse wheel scroll speed multiplier (rows per wheel event, baseline 1).
+  // Set via /scroll-speed. OPENCLAUDE_SCROLL_SPEED env var takes precedence.
+  scrollSpeed?: number
+
   // GitHub repo path mapping for teleport directory switching
   // Key: "owner/repo" (lowercase), Value: array of absolute paths where repo is cloned
   githubRepoPaths?: Record<string, string[]>
-
-  // Terminal emulator to launch for claude-cli:// deep links. Captured from
-  // TERM_PROGRAM during interactive sessions since the deep link handler runs
-  // headless (LaunchServices/xdg) with no TERM_PROGRAM set.
-  deepLinkTerminal?: string
 
   // iTerm2 it2 CLI setup
   iterm2It2SetupComplete?: boolean // Whether it2 setup has been verified
@@ -563,7 +542,6 @@ export type GlobalConfig = {
   officialMarketplaceAutoInstallFailReason?:
     | 'policy_blocked'
     | 'git_unavailable'
-    | 'gcs_unavailable'
     | 'unknown' // Reason for failure if applicable
   officialMarketplaceAutoInstallRetryCount?: number // Number of retry attempts
   officialMarketplaceAutoInstallLastAttemptTime?: number // Timestamp of last attempt
@@ -585,7 +563,7 @@ export type GlobalConfig = {
   lspRecommendationNeverPlugins?: string[] // Plugin IDs to never suggest
   lspRecommendationIgnoredCount?: number // Track ignored recommendations (stops after 5)
 
-  // Claude Code hint protocol state (<claude-code-hint /> tags from CLIs/SDKs).
+  // HuberClaude hint protocol state (<claude-code-hint /> tags from CLIs/SDKs).
   // Nested by hint type so future types (docs, mcp, ...) slot in without new
   // top-level keys.
   claudeCodeHints?: {
@@ -680,14 +658,28 @@ export type GlobalConfig = {
   logoColor?: string
 
   // Message-count-based compaction threshold. Set via /config.
-  // 'off' = disabled. Otherwise, one of '100', '200', '500', '1000'.
+  // 'off' = disabled. Otherwise, a preset ('100', '200', '500', '1000') or a
+  // hand-edited safe integer string of at least 100, bounded by the
+  // active-message hard cap when that cap is enabled.
   // When enabled, triggers forced compaction if the message count exceeds the
   // chosen threshold, regardless of token usage.
   maxMessagesCompactionThreshold?: MaxMessagesCompactionThreshold
 
+  // Token-percent auto-compaction trigger. Set via /config. An integer from
+  // 1 through 99: auto-compact at that percentage of effective context, or at
+  // the normal threshold if that is earlier. Takes precedence over
+  // OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE; unset (or invalid) defers to that
+  // environment variable and then to the normal threshold.
+  autoCompactTokenPercent?: number
+
   // Use a different (e.g. cheaper/faster) model for compaction.
   // Defaults to mainLoopModel when unset.
   compactModel?: string
+
+  // Global MCP server disabled list. When a project has no disabledMcpServers
+  // configured, this list is used as the fallback so MCP state is consistent
+  // across all projects.
+  disabledMcpServers?: string[]
 }
 
 /**
@@ -705,6 +697,7 @@ function createDefaultGlobalConfig(): GlobalConfig {
     verbose: false,
     editorMode: 'normal',
     autoCompactEnabled: true,
+    idleCompaction: true,
     contextCollapseEnabled: false,
     toolHistoryCompressionEnabled: true,
     showTurnDuration: true,
@@ -761,6 +754,7 @@ export const GLOBAL_CONFIG_KEYS = [
   'editorMode',
   'hasUsedBackslashReturn',
   'autoCompactEnabled',
+  'idleCompaction',
   'compactTailTurns',
   'replMaxTurns',
   'queryIdleTimeoutMs',
@@ -791,6 +785,8 @@ export const GLOBAL_CONFIG_KEYS = [
   'copyFullResponse',
   'copyOnSelect',
   'flickerFreeMode',
+  'focusView',
+  'scrollSpeed',
   'permissionExplainerEnabled',
   'prStatusFooterEnabled',
   'defaultStatusLineEnabled',
@@ -799,7 +795,9 @@ export const GLOBAL_CONFIG_KEYS = [
   'knowledgeGraphEnabled',
   'logoColor',
   'maxMessagesCompactionThreshold',
+  'autoCompactTokenPercent',
   'compactModel',
+  'disabledMcpServers',
 ] as const
 
 export type GlobalConfigKey = (typeof GLOBAL_CONFIG_KEYS)[number]
@@ -897,6 +895,12 @@ export function isPathTrusted(dir: string): boolean {
   }
 }
 
+/** Persisted trust for a selected workspace, including its canonical Git project. */
+export function isWorkspaceTrusted(directory: string): boolean {
+  return getCurrentProjectConfig(directory).hasTrustDialogAccepted === true ||
+    isPathTrusted(directory)
+}
+
 // We have to put this test code here because Jest doesn't support mocking ES modules :O
 // Use function accessors backed by `var` so cyclic test-only module graphs
 // never trip TDZ while config.ts is still evaluating.
@@ -946,6 +950,17 @@ function wouldLoseAuthState(fresh: {
     cached.hasCompletedOnboarding === true &&
     fresh.hasCompletedOnboarding !== true
   return lostOauth || lostOnboarding
+}
+
+export function hasAcknowledgedCodeMode(): boolean {
+  return getGlobalConfig().hasAcknowledgedCodeMode === true
+}
+
+export function markCodeModeAcknowledged(): void {
+  saveGlobalConfig(current => ({
+    ...current,
+    hasAcknowledgedCodeMode: true,
+  }))
 }
 
 export function saveGlobalConfig(
@@ -1354,23 +1369,7 @@ export function getGlobalConfig(): GlobalConfig {
 export function getRemoteControlAtStartup(): boolean {
   const explicit = getGlobalConfig().remoteControlAtStartup
   if (explicit !== undefined) return explicit
-  if (feature('CCR_AUTO_CONNECT')) {
-    if (ccrAutoConnect?.getCcrAutoConnectDefault()) return true
-  }
   return false
-}
-
-export function getCustomApiKeyStatus(
-  truncatedApiKey: string,
-): 'approved' | 'rejected' | 'new' {
-  const config = getGlobalConfig()
-  if (config.customApiKeyResponses?.approved?.includes(truncatedApiKey)) {
-    return 'approved'
-  }
-  if (config.customApiKeyResponses?.rejected?.includes(truncatedApiKey)) {
-    return 'rejected'
-  }
-  return 'new'
 }
 
 function saveConfig<A extends object>(
@@ -1978,27 +1977,19 @@ function getConfig<A>(
   }
 }
 
-// Memoized function to get the project path for config lookup
-export const getProjectPathForConfig = memoize((): string => {
-  const originalCwd = getOriginalCwd()
-  const gitRoot = findCanonicalGitRoot(originalCwd)
+function projectConfigKey(cwd: string): string {
+  return normalizePathForConfigKey(findCanonicalGitRoot(cwd) ?? resolve(cwd))
+}
 
-  if (gitRoot) {
-    // Normalize for consistent JSON keys (forward slashes on all platforms)
-    // This ensures paths like C:\Users\... and C:/Users/... map to the same key
-    return normalizePathForConfigKey(gitRoot)
-  }
+// The CLI keeps the same project identity even when its working directory changes.
+export const getProjectPathForConfig = memoize(() => projectConfigKey(getOriginalCwd()))
 
-  // Not in a git repo
-  return normalizePathForConfigKey(resolve(originalCwd))
-})
-
-export function getCurrentProjectConfig(): ProjectConfig {
-  if (process.env.NODE_ENV === 'test') {
+export function getCurrentProjectConfig(cwd?: string): ProjectConfig {
+  if (process.env.NODE_ENV === 'test' && cwd === undefined) {
     return getTestProjectConfigForTesting()
   }
 
-  const absolutePath = getProjectPathForConfig()
+  const absolutePath = cwd === undefined ? getProjectPathForConfig() : projectConfigKey(cwd)
   const config = getGlobalConfig()
 
   if (!config.projects) {
@@ -2017,11 +2008,14 @@ export function getCurrentProjectConfig(): ProjectConfig {
 }
 
 export function saveCurrentProjectConfig(
-  updater: (currentConfig: ProjectConfig) => ProjectConfig,
+  updater: (
+    currentConfig: ProjectConfig,
+    globalConfig: Readonly<GlobalConfig>,
+  ) => ProjectConfig,
 ): void {
   if (process.env.NODE_ENV === 'test') {
     const current = getTestProjectConfigForTesting()
-    const config = updater(current)
+    const config = updater(current, getTestGlobalConfigForTesting())
     // Skip if no changes (same reference returned)
     if (config === current) {
       return
@@ -2039,7 +2033,7 @@ export function saveCurrentProjectConfig(
       current => {
         const currentProjectConfig =
           current.projects?.[absolutePath] ?? DEFAULT_PROJECT_CONFIG
-        const newProjectConfig = updater(currentProjectConfig)
+        const newProjectConfig = updater(currentProjectConfig, current)
         // Skip if no changes (same reference returned)
         if (newProjectConfig === currentProjectConfig) {
           return current
@@ -2075,7 +2069,7 @@ export function saveCurrentProjectConfig(
     }
     const currentProjectConfig =
       config.projects?.[absolutePath] ?? DEFAULT_PROJECT_CONFIG
-    const newProjectConfig = updater(currentProjectConfig)
+    const newProjectConfig = updater(currentProjectConfig, config)
     // Skip if no changes (same reference returned)
     if (newProjectConfig === currentProjectConfig) {
       return

@@ -7,7 +7,6 @@ import { randomUUID, type UUID } from 'crypto'
 import {
   getLastMainRequestId,
   getOriginalCwd,
-  getSessionId,
   regenerateSessionId,
 } from '../../bootstrap/state.js'
 import {
@@ -18,6 +17,7 @@ import type { AppState } from '../../state/AppState.js'
 import { isInProcessTeammateTask } from '../../tasks/InProcessTeammateTask/types.js'
 import {
   isLocalAgentTask,
+  initAgentTaskOutput,
   type LocalAgentTaskState,
 } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import { isLocalShellTask } from '../../tasks/LocalShellTask/guards.js'
@@ -32,6 +32,7 @@ import {
 } from '../../utils/hooks.js'
 import { logError } from '../../utils/log.js'
 import { clearAllPlanSlugs } from '../../utils/plans.js'
+import { resetReplModeToSessionEligibility } from '../../tools/REPLTool/constants.js'
 import { setCwd } from '../../utils/Shell.js'
 import { processSessionStartHooks } from '../../utils/sessionStart.js'
 import {
@@ -39,11 +40,11 @@ import {
   getAgentTranscriptPath,
   recordGoalState,
   resetSessionFilePointer,
+  saveCodeModeState,
   saveWorktreeState,
 } from '../../utils/sessionStorage.js'
 import {
   evictTaskOutput,
-  initTaskOutputAsSymlink,
 } from '../../utils/task/diskOutput.js'
 import { getCurrentWorktreeSession } from '../../utils/worktree.js'
 import { clearSessionCaches } from './caches.js'
@@ -66,7 +67,7 @@ export async function clearConversation({
   setConversationId?: (id: UUID) => void
 }): Promise<void> {
   // Execute SessionEnd hooks before clearing (bounded by
-  // CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS, default 1.5s)
+  // OPENCLAUDE_SESSIONEND_HOOKS_TIMEOUT_MS, default 1.5s)
   const sessionEndTimeoutMs = getSessionEndHookTimeoutMs()
   const { signal, cleanup } = createCombinedAbortSignal(undefined, {
     timeoutMs: sessionEndTimeoutMs,
@@ -117,14 +118,6 @@ export async function clearConversation({
 
   setMessages(() => [])
 
-  // Clear context-blocked flag so proactive ticks resume after /clear
-  if (feature('PROACTIVE') || feature('KAIROS')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const { setContextBlocked } = require('../../proactive/index.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    setContextBlocked(false)
-  }
-
   // Force logo re-render by updating conversationId
   if (setConversationId) {
     setConversationId(randomUUID())
@@ -155,7 +148,7 @@ export async function clearConversation({
         try {
           if (task.status === 'running') {
             if (isLocalShellTask(task)) {
-              task.shellCommand?.kill()
+              void task.shellCommand?.kill()
               task.shellCommand?.cleanup()
               if (task.cleanupTimeoutId) {
                 clearTimeout(task.cleanupTimeoutId)
@@ -213,26 +206,32 @@ export async function clearConversation({
   // Generate new session ID to provide fresh state
   // Set the old session as parent for analytics lineage tracking
   regenerateSessionId({ setCurrentAsParent: true })
-  // Update the environment variable so subprocesses use the new session ID
-  if (process.env.USER_TYPE === 'ant' && process.env.CLAUDE_CODE_SESSION_ID) {
-    process.env.CLAUDE_CODE_SESSION_ID = getSessionId()
-  }
   await resetSessionFilePointer()
+  saveCodeModeState(resetReplModeToSessionEligibility())
 
   // Preserved local_agent tasks had their TaskOutput symlink baked against the
   // old session ID at spawn time, but post-clear transcript writes land under
-  // the new session directory (appendEntry re-reads getSessionId()). Re-point
+  // the new session directory (new chains capture the current session). Re-point
   // the symlinks so TaskOutput reads the live file instead of a frozen pre-clear
   // snapshot. Only re-point running tasks — finished tasks will never write
   // again, so re-pointing would replace a valid symlink with a dangling one.
   // Main-session tasks use the same per-agent path (they write via
   // recordSidechainTranscript to getAgentTranscriptPath), so no special case.
   for (const task of preservedLocalAgents) {
-    if (task.status !== 'running') continue
-    void initTaskOutputAsSymlink(
-      task.id,
-      getAgentTranscriptPath(asAgentId(task.agentId)),
-    )
+    // Re-read after clear's awaits: completion may have finished the producer
+    // since preservedLocalAgents was captured, without publishing success yet.
+    const currentTask = getAppState?.().tasks[task.id]
+    if (!isLocalAgentTask(currentTask) || currentTask.status !== 'running' || currentTask.producerFinished) continue
+    const destination = getAgentTranscriptPath(asAgentId(task.agentId))
+    const outputReady = initAgentTaskOutput(task.id, destination)
+    void outputReady.catch(() => {})
+    // Publish before yielding so completion joins this replacement. Once
+    // completion starts, producerFinished prevents any further retargeting.
+    setAppState?.(prev => {
+      const current = prev.tasks[task.id]
+      if (!isLocalAgentTask(current) || current.status !== 'running' || current.producerFinished) return prev
+      return { ...prev, tasks: { ...prev.tasks, [task.id]: { ...current, outputReady } } }
+    })
   }
 
   // Re-persist mode and worktree state after the clear so future --resume

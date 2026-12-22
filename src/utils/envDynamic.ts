@@ -1,4 +1,3 @@
-import { feature } from 'bun:bundle'
 import { stat } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
 import { env, JETBRAINS_IDES } from './env.js'
@@ -18,7 +17,7 @@ const getIsDocker = memoize(async (): Promise<boolean> => {
 function getIsBubblewrapSandbox(): boolean {
   return (
     process.platform === 'linux' &&
-    isEnvTruthy(process.env.CLAUDE_CODE_BUBBLEWRAP)
+    isEnvTruthy(process.env.OPENCLAUDE_BUBBLEWRAP)
   )
 }
 
@@ -50,9 +49,6 @@ if (process.platform === 'linux') {
  * whose result is cached at module load. If the cache isn't populated yet, returns false.
  */
 function isMuslEnvironment(): boolean {
-  if (feature('IS_LIBC_MUSL')) return true
-  if (feature('IS_LIBC_GLIBC')) return false
-
   // Fallback for node: runtime detection via pre-populated cache
   if (process.platform !== 'linux') return false
   return muslRuntimeCache ?? false

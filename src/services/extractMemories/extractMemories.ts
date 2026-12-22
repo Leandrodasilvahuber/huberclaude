@@ -15,7 +15,6 @@
 
 import { feature } from 'bun:bundle'
 import { basename } from 'path'
-import { getIsRemoteMode } from '../../bootstrap/state.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import { ENTRYPOINT_NAME } from '../../memdir/memdir.js'
 import {
@@ -311,8 +310,6 @@ export function initExtractMemories(): void {
    *  considers messages added since the previous extraction. */
   let lastMemoryMessageUuid: string | undefined
 
-  /** One-shot flag: once we log that the gate is disabled, don't repeat. */
-  let hasLoggedGateFailure = false
 
   /** True while runExtraction is executing — prevents overlapping runs. */
   let inProgress = false
@@ -367,10 +364,6 @@ export function initExtractMemories(): void {
       return
     }
 
-    const teamMemoryEnabled = feature('TEAMMEM')
-      ? teamMemPaths!.isTeamMemoryEnabled()
-      : false
-
     const skipIndex = getFeatureValue_CACHED_MAY_BE_STALE(
       'tengu_moth_copse',
       false,
@@ -409,6 +402,13 @@ export function initExtractMemories(): void {
       const existingMemories = formatMemoryManifest(
         await scanMemoryFiles(memoryDir, extractionAbortController.signal),
       )
+
+      // Resolve sync eligibility inside the in-progress guard. A newer
+      // context can supersede this one during the scan or the Git lookup.
+      const teamMemoryEnabled = feature('TEAMMEM')
+        ? false
+        : false
+      if (extractionAbortController.signal.aborted) return
 
       const userPrompt =
         feature('TEAMMEM') && teamMemoryEnabled
@@ -580,10 +580,6 @@ export function initExtractMemories(): void {
     }
 
     if (!getFeatureValue_CACHED_MAY_BE_STALE('tengu_passport_quail', false)) {
-      if (process.env.USER_TYPE === 'ant' && !hasLoggedGateFailure) {
-        hasLoggedGateFailure = true
-        logEvent('tengu_extract_memories_gate_disabled', {})
-      }
       return
     }
 
@@ -593,11 +589,6 @@ export function initExtractMemories(): void {
     }
 
     if (isMemoryWriteApprovalRequired()) {
-      return
-    }
-
-    // Skip in remote mode
-    if (getIsRemoteMode()) {
       return
     }
 

@@ -7,28 +7,25 @@ import * as React from 'react';
 import { useState, useCallback } from 'react';
 import { useKeybinding, useKeybindings } from '../../keybindings/useKeybinding.js';
 import figures from 'figures';
-import { type GlobalConfig, saveGlobalConfig, getCurrentProjectConfig, type OutputStyle, MAX_MESSAGES_COMPACTION_THRESHOLDS, normalizeMaxMessagesCompactionThreshold } from '../../utils/config.js';
-import { normalizeApiKeyForConfig } from '../../utils/authPortable.js';
-import { getGlobalConfig, getAutoUpdaterDisabledReason, formatAutoUpdaterDisabledReason, getRemoteControlAtStartup } from '../../utils/config.js';
+import { type GlobalConfig, saveGlobalConfig, getCurrentProjectConfig, type OutputStyle, normalizeMaxMessagesCompactionThreshold } from '../../utils/config.js';
+import { getGlobalConfig } from '../../utils/config.js';
 import { normalizeCompactTailTurns } from '../../utils/relevancePruning.js';
 import { normalizeReplMaxTurns, REPL_MAX_TURNS_OPTIONS } from '../../utils/replMaxTurns.js';
+import { getMaxMessagesCompactionThresholdPicker } from '../../utils/maxActiveMessages.js';
 import { formatQueryIdleTimeoutMs } from '../../utils/queryGuardConfig.js';
 import { createQueryIdleTimeoutSetting } from './queryIdleTimeoutSetting.js';
+import { createAutoCompactTokenPercentSetting } from './autoCompactTokenPercentSetting.js';
+import { normalizeAutoCompactTokenPercent } from '../../utils/autoCompactTokenPercent.js';
 import chalk from 'chalk';
 import { getModeColor, permissionModeTitle, permissionModeFromString, toExternalPermissionMode, isExternalPermissionMode, PERMISSION_MODES, type ExternalPermissionMode, type PermissionMode } from '../../utils/permissions/PermissionMode.js';
-import { getAutoModeEnabledState, hasAutoModeOptInAnySource, transitionPlanAutoMode } from '../../utils/permissions/permissionSetup.js';
 import { logError } from '../../utils/log.js';
 import { logEvent, type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from 'src/services/analytics/index.js';
-import { isBridgeEnabled } from '../../bridge/bridgeEnabled.js';
 import { ThemePicker } from '../ThemePicker.js';
 import { useAppState, useSetAppState, useAppStateStore } from '../../state/AppState.js';
 import { ModelPicker } from '../ModelPicker.js';
 import { modelDisplayString, isOpus1mMergeEnabled } from '../../utils/model/model.js';
 import { isBilledAsExtraUsage } from '../../utils/extraUsage.js';
 import { ClaudeMdExternalIncludesDialog } from '../ClaudeMdExternalIncludesDialog.js';
-import { ChannelDowngradeDialog, type ChannelDowngradeChoice } from '../ChannelDowngradeDialog.js';
-import { Dialog } from '../design-system/Dialog.js';
-import { Select } from '../CustomSelect/index.js';
 import { OutputStylePicker } from '../OutputStylePicker.js';
 import { LanguagePicker } from '../LanguagePicker.js';
 import { getExternalClaudeMdIncludes, getMemoryFiles, hasExternalClaudeMdIncludes, type MemoryFileInfo } from 'src/utils/claudemd.js';
@@ -41,8 +38,10 @@ import { SearchBox } from '../SearchBox.js';
 import { isSupportedTerminal, hasAccessToIDEExtensionDiffFeature } from '../../utils/ide.js';
 import { getInitialSettings, getSettingsForSource, updateSettingsForSource } from '../../utils/settings/settings.js';
 import { getUserMsgOptIn, setUserMsgOptIn } from '../../bootstrap/state.js';
+import { getSiblingSkillsHomeDisplayPath, resolveSiblingSkillsHomes, SIBLING_SKILL_HOMES, siblingSkillsSettingPatch } from '../../skills/siblingSkillHomes.js';
+import { skillChangeDetector } from '../../utils/skills/skillChangeDetector.js';
 import { DEFAULT_OUTPUT_STYLE_NAME } from 'src/constants/outputStyles.js';
-import { isEnvTruthy, isRunningOnHomespace } from 'src/utils/envUtils.js';
+import { isEnvTruthy } from 'src/utils/envUtils.js';
 import type { LocalJSXCommandContext, CommandResultDisplay } from '../../commands.js';
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js';
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js';
@@ -50,7 +49,6 @@ import { getCliTeammateModeOverride, clearCliTeammateModeOverride } from '../../
 import { getHardcodedTeammateModelFallback } from '../../utils/swarm/teammateModel.js';
 import { useSearchInput } from '../../hooks/useSearchInput.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
-import { clearFastModeCooldown, FAST_MODE_MODEL_DISPLAY, isFastModeAvailable, isFastModeEnabled, getFastModeModel, isFastModeSupportedByModel } from '../../utils/fastMode.js';
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
 import { getDefaultPermissionModeOptions } from '../../utils/permissions/defaultPermissionModeOptions.js';
 type Props = {
@@ -86,7 +84,7 @@ type Setting = (SettingBase & {
   onChange(value: string): void;
   type: 'managedEnum';
 });
-type SubMenu = 'Theme' | 'Model' | 'TeammateModel' | 'CompactModel' | 'ExternalIncludes' | 'OutputStyle' | 'ChannelDowngrade' | 'Language' | 'EnableAutoUpdates';
+type SubMenu = 'Theme' | 'Model' | 'TeammateModel' | 'CompactModel' | 'ExternalIncludes' | 'OutputStyle' | 'Language';
 export function Config({
   onClose,
   context,
@@ -125,18 +123,17 @@ export function Config({
   const mainLoopModel = useAppState(s => s.mainLoopModel);
   const verbose = useAppState(s_0 => s_0.verbose);
   const thinkingEnabled = useAppState(s_1 => s_1.thinkingEnabled);
-  const isFastMode = useAppState(s_2 => isFastModeEnabled() ? s_2.fastMode : false);
+  const isFastMode = useAppState(s_2 => false);
   const promptSuggestionEnabled = useAppState(s_3 => s_3.promptSuggestionEnabled);
   // Show auto in the default-mode dropdown when the user has opted in OR the
   // config is fully 'enabled' — even if currently circuit-broken ('disabled'),
   // an opted-in user should still see it in settings (it's a temporary state).
-  const showAutoInDefaultModePicker = feature('TRANSCRIPT_CLASSIFIER') ? hasAutoModeOptInAnySource() || getAutoModeEnabledState() === 'enabled' : false;
+  const showAutoInDefaultModePicker = false;
   // Chat/Transcript view picker is visible to entitled users (pass the GB
   // gate) even if they haven't opted in this session — it IS the persistent
   // opt-in. 'chat' written here is read at next startup by main.tsx which
   // sets userMsgOptIn if still entitled.
   /* eslint-disable @typescript-eslint/no-require-imports */
-  const showDefaultViewPicker = feature('KAIROS') || feature('KAIROS_BRIEF') ? (require('../../tools/BriefTool/BriefTool.js') as typeof import('../../tools/BriefTool/BriefTool.js')).isBriefEntitled() : false;
   /* eslint-enable @typescript-eslint/no-require-imports */
   const setAppState = useSetAppState();
   const [changes, setChanges] = useState<{
@@ -164,8 +161,6 @@ export function Config({
       fastMode: s_4.fastMode,
       promptSuggestionEnabled: s_4.promptSuggestionEnabled,
       isBriefOnly: s_4.isBriefOnly,
-      replBridgeEnabled: s_4.replBridgeEnabled,
-      replBridgeOutboundOnly: s_4.replBridgeOutboundOnly,
       settings: s_4.settings
     };
   });
@@ -201,7 +196,7 @@ export function Config({
     onIsSearchModeChange?.(ownsEsc);
   }, [ownsEsc, onIsSearchModeChange]);
   const isConnectedToIde = hasAccessToIDEExtensionDiffFeature(context.options.mcpClients);
-  const isFileCheckpointingAvailable = !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING);
+  const isFileCheckpointingAvailable = !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_FILE_CHECKPOINTING);
   const memoryFiles = React.use(getMemoryFiles(true)) as MemoryFileInfo[];
   function getPendingExternalIncludesScope(): 'User' | 'Project' | null {
     const cfg = getCurrentProjectConfig();
@@ -213,7 +208,6 @@ export function Config({
   }
   const pendingScope = getPendingExternalIncludesScope();
   const shouldShowExternalIncludesToggle = pendingScope !== null;
-  const autoUpdaterDisabledReason = getAutoUpdaterDisabledReason();
   function onChangeMainModelConfig(value: string | null): void {
     const previousModel = mainLoopModel;
     logEvent('tengu_config_model_changed', {
@@ -274,6 +268,7 @@ export function Config({
     });
   }
 
+  const maxMessagesCompactionThresholdPicker = getMaxMessagesCompactionThresholdPicker(globalConfig.maxMessagesCompactionThreshold);
   // TODO: Add MCP servers
   const settingsItems: Setting[] = [
   // Global settings
@@ -296,13 +291,32 @@ export function Config({
       });
     }
   }, {
+    id: 'idleCompaction',
+    label: 'Idle compact',
+    value: globalConfig.idleCompaction,
+    type: 'boolean' as const,
+    onChange(idleCompaction: boolean) {
+      saveGlobalConfig(current => ({
+        ...current,
+        idleCompaction
+      }));
+      setGlobalConfig({
+        ...getGlobalConfig(),
+        idleCompaction
+      });
+      logEvent('tengu_idle_compact_setting_changed', {
+        enabled: idleCompaction
+      });
+    }
+  }, {
     id: 'maxMessagesCompactionThreshold',
     label: 'Message-count compaction',
-    value: normalizeMaxMessagesCompactionThreshold(globalConfig.maxMessagesCompactionThreshold),
-    options: [...MAX_MESSAGES_COMPACTION_THRESHOLDS],
+    // Keeps a hand-edited custom value selectable alongside the presets.
+    value: maxMessagesCompactionThresholdPicker.value,
+    options: maxMessagesCompactionThresholdPicker.options,
     type: 'enum' as const,
     onChange(maxMessagesCompactionThreshold: string) {
-      const normalizedThreshold = normalizeMaxMessagesCompactionThreshold(maxMessagesCompactionThreshold);
+      const normalizedThreshold = maxMessagesCompactionThresholdPicker.parseOption(maxMessagesCompactionThreshold);
       saveGlobalConfig(current => ({
         ...current,
         maxMessagesCompactionThreshold: normalizedThreshold
@@ -315,7 +329,16 @@ export function Config({
         threshold: normalizedThreshold as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
     }
-  }, {
+  }, createAutoCompactTokenPercentSetting(globalConfig, process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE, {
+    saveGlobalConfig,
+    getGlobalConfig,
+    setGlobalConfig,
+    logChange(percent) {
+      logEvent('tengu_auto_compact_token_percent_changed', {
+        percent
+      });
+    }
+  }), {
     id: 'compactTailTurns',
     label: 'Compaction: recent messages kept',
     // Display and persist through the SAME normalization autoCompact applies,
@@ -494,41 +517,24 @@ export function Config({
       });
     }
   },
-  // Fast mode toggle (internal-only, eliminated from external builds)
-  ...(isFastModeEnabled() && isFastModeAvailable() ? [{
-    id: 'fastMode',
-    label: `Fast mode (${FAST_MODE_MODEL_DISPLAY} only)`,
-    value: !!isFastMode,
+  // Skills read from other agents' homes (~/.agents/skills, ~/.claude/skills).
+  // Hidden when a source that outranks user settings (managed policy,
+  // --settings, local settings) pins the setting: this toggle writes user
+  // settings, so it could not change the effective value.
+  ...resolveSiblingSkillsHomes().filter(home => !home.pinnedBy).map(home => ({
+    id: home.settingKey,
+    label: home.configLabel,
+    value: home.enabled,
     type: 'boolean' as const,
-    onChange(enabled_0: boolean) {
-      clearFastModeCooldown();
-      updateSettingsForSource('userSettings', {
-        fastMode: enabled_0 ? true : undefined
-      });
-      if (enabled_0) {
-        setAppState(prev_7 => ({
-          ...prev_7,
-          mainLoopModel: getFastModeModel(),
-          mainLoopModelForSession: null,
-          fastMode: true
-        }));
-        setChanges(prev_8 => ({
-          ...prev_8,
-          model: getFastModeModel(),
-          'Fast mode': 'ON'
-        }));
-      } else {
-        setAppState(prev_9 => ({
-          ...prev_9,
-          fastMode: false
-        }));
-        setChanges(prev_10 => ({
-          ...prev_10,
-          'Fast mode': 'OFF'
-        }));
-      }
+    onChange(enabled: boolean) {
+      updateSettingsForSource('userSettings', siblingSkillsSettingPatch(home, enabled));
+      setSettingsData(prev_sibling => ({
+        ...prev_sibling,
+        ...siblingSkillsSettingPatch(home, enabled)
+      }));
+      void skillChangeDetector.reloadAfterSkillSourceSettingsChange();
     }
-  }] : []), ...(getFeatureValue_CACHED_MAY_BE_STALE('tengu_chomp_inflection', false) ? [{
+  })), ...(getFeatureValue_CACHED_MAY_BE_STALE('tengu_chomp_inflection', false) ? [{
     id: 'promptSuggestionEnabled',
     label: 'Prompt suggestions',
     value: promptSuggestionEnabled,
@@ -681,38 +687,7 @@ export function Config({
         value: mode as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
     }
-  }, ...(feature('TRANSCRIPT_CLASSIFIER') && showAutoInDefaultModePicker ? [{
-    id: 'useAutoModeDuringPlan',
-    label: 'Use auto mode during plan',
-    value: (settingsData as {
-      useAutoModeDuringPlan?: boolean;
-    } | undefined)?.useAutoModeDuringPlan ?? true,
-    type: 'boolean' as const,
-    onChange(useAutoModeDuringPlan: boolean) {
-      updateSettingsForSource('userSettings', {
-        useAutoModeDuringPlan
-      });
-      setSettingsData(prev_14 => ({
-        ...prev_14,
-        useAutoModeDuringPlan
-      }));
-      // Internal writes suppress the file watcher, so
-      // applySettingsChange won't fire. Reconcile directly so
-      // mid-plan toggles take effect immediately.
-      setAppState(prev_15 => {
-        const next = transitionPlanAutoMode(prev_15.toolPermissionContext);
-        if (next === prev_15.toolPermissionContext) return prev_15;
-        return {
-          ...prev_15,
-          toolPermissionContext: next
-        };
-      });
-      setChanges(prev_16 => ({
-        ...prev_16,
-        'Use auto mode during plan': useAutoModeDuringPlan
-      }));
-    }
-  }] : []), {
+  }, {
     id: 'respectGitignore',
     label: 'Respect .gitignore in file picker',
     value: globalConfig.respectGitignore,
@@ -774,7 +749,7 @@ export function Config({
   }] : []), {
     id: 'flickerFreeMode',
     label: 'Flicker-free mode',
-    value: globalConfig.flickerFreeMode ?? (process.env.USER_TYPE === 'ant'),
+    value: globalConfig.flickerFreeMode ?? (false),
     type: 'boolean' as const,
     onChange(flickerFreeMode: boolean) {
       saveGlobalConfig(current => ({
@@ -790,23 +765,31 @@ export function Config({
         value: String(flickerFreeMode) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
     }
-  },
-  // autoUpdates setting is hidden - use DISABLE_AUTOUPDATER env var to control
-  autoUpdaterDisabledReason ? {
-    id: 'autoUpdatesChannel',
-    label: 'Auto-update channel',
-    value: 'disabled',
-    type: 'managedEnum' as const,
-    onChange() {}
-  } : {
-    id: 'autoUpdatesChannel',
-    label: 'Auto-update channel',
-    value: settingsData?.autoUpdatesChannel ?? 'latest',
-    type: 'managedEnum' as const,
-    onChange() {
-      // Handled via toggleSetting -> 'ChannelDowngrade'
-    }
   }, {
+    id: 'focusView',
+    label: 'Focus view',
+    value: globalConfig.focusView ?? false,
+    type: 'boolean' as const,
+    onChange(focusView: boolean) {
+      saveGlobalConfig(current => ({
+        ...current,
+        focusView
+      }));
+      // The save can be skipped (permission error), so show and log what is stored.
+      const stored = getGlobalConfig().focusView ?? false;
+      setGlobalConfig({
+        ...getGlobalConfig(),
+        focusView: stored
+      });
+      if (stored === focusView) {
+        logEvent('tengu_config_changed', {
+          setting: 'focusView' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          value: String(focusView) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
+        });
+      }
+    }
+  },
+  {
     id: 'theme',
     label: 'Theme',
     value: themeSetting,
@@ -814,7 +797,7 @@ export function Config({
     onChange: setTheme
   }, {
     id: 'notifChannel',
-    label: feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION') ? 'Local notifications' : 'Notifications',
+    label: 'Notifications',
     value: globalConfig.preferredNotifChannel,
     options: ['auto', 'iterm2', 'terminal_bell', 'iterm2_with_bell', 'kitty', 'ghostty', 'notifications_disabled'],
     type: 'enum',
@@ -828,97 +811,13 @@ export function Config({
         preferredNotifChannel: notifChannel
       });
     }
-  }, ...(feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION') ? [{
-    id: 'taskCompleteNotifEnabled',
-    label: 'Push when idle',
-    value: globalConfig.taskCompleteNotifEnabled ?? false,
-    type: 'boolean' as const,
-    onChange(taskCompleteNotifEnabled: boolean) {
-      saveGlobalConfig(current_10 => ({
-        ...current_10,
-        taskCompleteNotifEnabled
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        taskCompleteNotifEnabled
-      });
-    }
   }, {
-    id: 'inputNeededNotifEnabled',
-    label: 'Push when input needed',
-    value: globalConfig.inputNeededNotifEnabled ?? false,
-    type: 'boolean' as const,
-    onChange(inputNeededNotifEnabled: boolean) {
-      saveGlobalConfig(current_11 => ({
-        ...current_11,
-        inputNeededNotifEnabled
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        inputNeededNotifEnabled
-      });
-    }
-  }, {
-    id: 'agentPushNotifEnabled',
-    label: 'Push when Claude decides',
-    value: globalConfig.agentPushNotifEnabled ?? false,
-    type: 'boolean' as const,
-    onChange(agentPushNotifEnabled: boolean) {
-      saveGlobalConfig(current_12 => ({
-        ...current_12,
-        agentPushNotifEnabled
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        agentPushNotifEnabled
-      });
-    }
-  }] : []), {
     id: 'outputStyle',
     label: 'Output style',
     value: currentOutputStyle,
     type: 'managedEnum' as const,
     onChange: () => {} // handled by OutputStylePicker submenu
-  }, ...(showDefaultViewPicker ? [{
-    id: 'defaultView',
-    label: 'What you see by default',
-    // 'default' means the setting is unset — currently resolves to
-    // transcript (main.tsx falls through when defaultView !== 'chat').
-    // String() narrows the conditional-schema-spread union to string.
-    value: settingsData?.defaultView === undefined ? 'default' : String(settingsData.defaultView),
-    options: ['transcript', 'chat', 'default'],
-    type: 'enum' as const,
-    onChange(selected: string) {
-      const defaultView = selected === 'default' ? undefined : selected as 'chat' | 'transcript';
-      updateSettingsForSource('localSettings', {
-        defaultView
-      });
-      setSettingsData(prev_17 => ({
-        ...prev_17,
-        defaultView
-      }));
-      const nextBrief = defaultView === 'chat';
-      setAppState(prev_18 => {
-        if (prev_18.isBriefOnly === nextBrief) return prev_18;
-        return {
-          ...prev_18,
-          isBriefOnly: nextBrief
-        };
-      });
-      // Keep userMsgOptIn in sync so the tool list follows the view.
-      // Two-way now (same as /brief) — accepting a cache invalidation
-      // is better than leaving the tool on after switching away.
-      // Reverted on Escape via initialUserMsgOptIn snapshot.
-      setUserMsgOptIn(nextBrief);
-      setChanges(prev_19 => ({
-        ...prev_19,
-        'Default view': selected
-      }));
-      logEvent('tengu_default_view_setting_changed', {
-        value: (defaultView ?? 'unset') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-      });
-    }
-  }] : []), {
+  }, {
     id: 'language',
     label: 'Language',
     value: currentLanguage ?? 'Default (English)',
@@ -1036,26 +935,7 @@ export function Config({
         source: 'config_panel' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
     }
-  }] : []), {
-    id: 'claudeInChromeDefaultEnabled',
-    label: 'Claude in Chrome enabled by default',
-    value: globalConfig.claudeInChromeDefaultEnabled ?? true,
-    type: 'boolean' as const,
-    onChange(enabled_5: boolean) {
-      saveGlobalConfig(current_18 => ({
-        ...current_18,
-        claudeInChromeDefaultEnabled: enabled_5
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        claudeInChromeDefaultEnabled: enabled_5
-      });
-      logEvent('tengu_claude_in_chrome_setting_changed', {
-        enabled: enabled_5
-      });
-    }
-  },
-  // Teammate mode (only shown when agent swarms are enabled)
+  }] : []),   // Teammate mode (only shown when agent swarms are enabled)
   ...(isAgentSwarmsEnabled() ? (() => {
     const cliOverride = getCliTeammateModeOverride();
     const label = cliOverride ? `Teammate mode [overridden: ${cliOverride}]` : 'Teammate mode';
@@ -1090,55 +970,7 @@ export function Config({
       type: 'managedEnum' as const,
       onChange() {}
     }];
-  })() : []),
-  // Remote at startup toggle — gated on build flag + GrowthBook + policy
-  ...(feature('BRIDGE_MODE') && isBridgeEnabled() ? [{
-    id: 'remoteControlAtStartup',
-    label: 'Enable Remote Control for all sessions',
-    value: globalConfig.remoteControlAtStartup === undefined ? 'default' : String(globalConfig.remoteControlAtStartup),
-    options: ['true', 'false', 'default'],
-    type: 'enum' as const,
-    onChange(selected_0: string) {
-      if (selected_0 === 'default') {
-        // Unset the config key so it falls back to the platform default
-        saveGlobalConfig(current_20 => {
-          if (current_20.remoteControlAtStartup === undefined) return current_20;
-          const next_0 = {
-            ...current_20
-          };
-          delete next_0.remoteControlAtStartup;
-          return next_0;
-        });
-        setGlobalConfig({
-          ...getGlobalConfig(),
-          remoteControlAtStartup: undefined
-        });
-      } else {
-        const enabled_6 = selected_0 === 'true';
-        saveGlobalConfig(current_21 => {
-          if (current_21.remoteControlAtStartup === enabled_6) return current_21;
-          return {
-            ...current_21,
-            remoteControlAtStartup: enabled_6
-          };
-        });
-        setGlobalConfig({
-          ...getGlobalConfig(),
-          remoteControlAtStartup: enabled_6
-        });
-      }
-      // Sync to AppState so useReplBridge reacts immediately
-      const resolved = getRemoteControlAtStartup();
-      setAppState(prev_20 => {
-        if (prev_20.replBridgeEnabled === resolved && !prev_20.replBridgeOutboundOnly) return prev_20;
-        return {
-          ...prev_20,
-          replBridgeEnabled: resolved,
-          replBridgeOutboundOnly: false
-        };
-      });
-    }
-  }] : []),   ...(shouldShowExternalIncludesToggle ? [{
+  })() : []),   ...(shouldShowExternalIncludesToggle ? [{
     id: 'showExternalIncludesDialog',
     label: pendingScope === 'User' ? 'User CLAUDE.md external includes' : 'External CLAUDE.md includes',
     value: (() => {
@@ -1148,60 +980,6 @@ export function Config({
     type: 'managedEnum' as const,
     onChange() {
       // Handled by toggleSetting -> setShowSubmenu('ExternalIncludes')
-    }
-  }] : []), ...(process.env.ANTHROPIC_API_KEY && !isRunningOnHomespace() ? [{
-    id: 'apiKey',
-    label: <Text>
-                Use custom API key:{' '}
-                <Text bold>
-                  {normalizeApiKeyForConfig(process.env.ANTHROPIC_API_KEY)}
-                </Text>
-              </Text>,
-    searchText: 'Use custom API key',
-    value: Boolean(process.env.ANTHROPIC_API_KEY && globalConfig.customApiKeyResponses?.approved?.includes(normalizeApiKeyForConfig(process.env.ANTHROPIC_API_KEY))),
-    type: 'boolean' as const,
-    onChange(useCustomKey: boolean) {
-      saveGlobalConfig(current_22 => {
-        const updated = {
-          ...current_22
-        };
-        if (!updated.customApiKeyResponses) {
-          updated.customApiKeyResponses = {
-            approved: [],
-            rejected: []
-          };
-        }
-        if (!updated.customApiKeyResponses.approved) {
-          updated.customApiKeyResponses = {
-            ...updated.customApiKeyResponses,
-            approved: []
-          };
-        }
-        if (!updated.customApiKeyResponses.rejected) {
-          updated.customApiKeyResponses = {
-            ...updated.customApiKeyResponses,
-            rejected: []
-          };
-        }
-        if (process.env.ANTHROPIC_API_KEY) {
-          const truncatedKey = normalizeApiKeyForConfig(process.env.ANTHROPIC_API_KEY);
-          if (useCustomKey) {
-            updated.customApiKeyResponses = {
-              ...updated.customApiKeyResponses,
-              approved: [...(updated.customApiKeyResponses.approved ?? []).filter(k => k !== truncatedKey), truncatedKey],
-              rejected: (updated.customApiKeyResponses.rejected ?? []).filter(k_0 => k_0 !== truncatedKey)
-            };
-          } else {
-            updated.customApiKeyResponses = {
-              ...updated.customApiKeyResponses,
-              approved: (updated.customApiKeyResponses.approved ?? []).filter(k_1 => k_1 !== truncatedKey),
-              rejected: [...(updated.customApiKeyResponses.rejected ?? []).filter(k_2 => k_2 !== truncatedKey), truncatedKey]
-            };
-          }
-        }
-        return updated;
-      });
-      setGlobalConfig(getGlobalConfig());
     }
   }] : [])];
 
@@ -1260,19 +1038,6 @@ export function Config({
       });
       return `Set ${key} to ${chalk.bold(value_2)}`;
     });
-    // Check for API key changes
-    // On homespace, ANTHROPIC_API_KEY is preserved in process.env for child
-    // processes but ignored by Claude Code itself (see auth.ts).
-    const effectiveApiKey = isRunningOnHomespace() ? undefined : process.env.ANTHROPIC_API_KEY;
-    const initialUsingCustomKey = Boolean(effectiveApiKey && initialConfig.current.customApiKeyResponses?.approved?.includes(normalizeApiKeyForConfig(effectiveApiKey)));
-    const currentUsingCustomKey = Boolean(effectiveApiKey && globalConfig.customApiKeyResponses?.approved?.includes(normalizeApiKeyForConfig(effectiveApiKey)));
-    if (initialUsingCustomKey !== currentUsingCustomKey) {
-      formattedChanges.push(`${currentUsingCustomKey ? 'Enabled' : 'Disabled'} custom API key`);
-      logEvent('tengu_config_changed', {
-        key: 'env.ANTHROPIC_API_KEY' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        value: currentUsingCustomKey as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-      });
-    }
     if (globalConfig.theme !== initialConfig.current.theme) {
       formattedChanges.push(`Set theme to ${chalk.bold(globalConfig.theme)}`);
     }
@@ -1300,9 +1065,16 @@ export function Config({
     if (globalConfig.autoCompactEnabled !== initialConfig.current.autoCompactEnabled) {
       formattedChanges.push(`${globalConfig.autoCompactEnabled ? 'Enabled' : 'Disabled'} auto-compact`);
     }
+    if (globalConfig.idleCompaction !== initialConfig.current.idleCompaction) {
+      formattedChanges.push(`${globalConfig.idleCompaction ? 'Enabled' : 'Disabled'} idle compact`);
+    }
     if (globalConfig.maxMessagesCompactionThreshold !== initialConfig.current.maxMessagesCompactionThreshold) {
       const threshold = normalizeMaxMessagesCompactionThreshold(globalConfig.maxMessagesCompactionThreshold);
       formattedChanges.push(threshold === 'off' ? 'Disabled message-count compaction' : `Set message-count compaction to ${threshold}`);
+    }
+    if (globalConfig.autoCompactTokenPercent !== initialConfig.current.autoCompactTokenPercent) {
+      const percent = normalizeAutoCompactTokenPercent(globalConfig.autoCompactTokenPercent);
+      formattedChanges.push(`${percent === undefined ? 'Set token-percent compaction to default (use environment)' : `Set token-percent compaction to ${percent}% of effective context`}; /ctx shows the token threshold`);
     }
     if (globalConfig.compactTailTurns !== initialConfig.current.compactTailTurns) {
       formattedChanges.push(`Set compaction recent messages kept to ${normalizeCompactTailTurns(globalConfig.compactTailTurns)}`);
@@ -1344,8 +1116,10 @@ export function Config({
       const remoteLabel = globalConfig.remoteControlAtStartup === undefined ? 'Reset Remote Control to default' : `${globalConfig.remoteControlAtStartup ? 'Enabled' : 'Disabled'} Remote Control for all sessions`;
       formattedChanges.push(remoteLabel);
     }
-    if (settingsData?.autoUpdatesChannel !== initialSettingsData.current?.autoUpdatesChannel) {
-      formattedChanges.push(`Set auto-update channel to ${chalk.bold(settingsData?.autoUpdatesChannel ?? 'latest')}`);
+    for (const home of SIBLING_SKILL_HOMES) {
+      if (settingsData?.[home.settingKey] !== initialSettingsData.current?.[home.settingKey]) {
+        formattedChanges.push(`${settingsData?.[home.settingKey] ? 'Enabled' : 'Disabled'} skills from ${getSiblingSkillsHomeDisplayPath(home)}`);
+      }
     }
     if (formattedChanges.length > 0) {
       onClose(formattedChanges.join('\n'));
@@ -1354,7 +1128,7 @@ export function Config({
         display: 'system'
       });
     }
-  }, [showSubmenu, changes, globalConfig, mainLoopModel, currentOutputStyle, currentLanguage, settingsData?.autoUpdatesChannel, isFastModeEnabled() ? (settingsData as Record<string, unknown> | undefined)?.fastMode : undefined, onClose]);
+  }, [showSubmenu, changes, globalConfig, mainLoopModel, currentOutputStyle, currentLanguage, settingsData?.agentsSkillsEnabled, settingsData?.claudeCodeSkillsEnabled, undefined, onClose]);
 
   // Restore all state stores to their mount-time snapshots. Changes are
   // applied to disk/AppState immediately on toggle, so "cancel" means
@@ -1391,18 +1165,14 @@ export function Config({
       outputStyle: il?.outputStyle
     });
     const iu = initialUserSettings;
+    const siblingSkillsSettingsChanged = SIBLING_SKILL_HOMES.some(home => getSettingsForSource('userSettings')?.[home.settingKey] !== iu?.[home.settingKey]);
     updateSettingsForSource('userSettings', {
+      agentsSkillsEnabled: iu?.agentsSkillsEnabled,
+      claudeCodeSkillsEnabled: iu?.claudeCodeSkillsEnabled,
       alwaysThinkingEnabled: iu?.alwaysThinkingEnabled,
       fastMode: iu?.fastMode,
       promptSuggestionEnabled: iu?.promptSuggestionEnabled,
-      autoUpdatesChannel: iu?.autoUpdatesChannel,
-      minimumVersion: iu?.minimumVersion,
       language: iu?.language,
-      ...(feature('TRANSCRIPT_CLASSIFIER') ? {
-        useAutoModeDuringPlan: (iu as {
-          useAutoModeDuringPlan?: boolean;
-        } | undefined)?.useAutoModeDuringPlan
-      } : {}),
       // ThemePicker's Ctrl+T writes this key directly — include it so the
       // disk state reverts along with the in-memory AppState.settings restore.
       syntaxHighlightingDisabled: iu?.syntaxHighlightingDisabled,
@@ -1417,6 +1187,9 @@ export function Config({
         defaultMode: iu.permissions.defaultMode
       }
     });
+    if (siblingSkillsSettingsChanged) {
+      void skillChangeDetector.reloadAfterSkillSourceSettingsChange();
+    }
     // AppState: batch-restore all possibly-touched fields.
     const ia = initialAppState;
     setAppState(prev_23 => ({
@@ -1428,12 +1201,7 @@ export function Config({
       fastMode: ia.fastMode,
       promptSuggestionEnabled: ia.promptSuggestionEnabled,
       isBriefOnly: ia.isBriefOnly,
-      replBridgeEnabled: ia.replBridgeEnabled,
-      replBridgeOutboundOnly: ia.replBridgeOutboundOnly,
       settings: ia.settings,
-      // Reconcile auto-mode state after useAutoModeDuringPlan revert above —
-      // the onChange handler may have activated/deactivated auto mid-plan.
-      toolPermissionContext: transitionPlanAutoMode(prev_23.toolPermissionContext)
     }));
     // Bootstrap state: restore userMsgOptIn. Only touched by the defaultView
     // onChange above, so no feature() guard needed here (that path only
@@ -1525,36 +1293,6 @@ export function Config({
           return;
       }
     }
-    if (setting_0.id === 'autoUpdatesChannel') {
-      if (autoUpdaterDisabledReason) {
-        // Auto-updates are disabled - show enable dialog instead
-        setShowSubmenu('EnableAutoUpdates');
-        setTabsHidden(true);
-        return;
-      }
-      const currentChannel = settingsData?.autoUpdatesChannel ?? 'latest';
-      if (currentChannel === 'latest') {
-        // Switching to stable - show downgrade dialog
-        setShowSubmenu('ChannelDowngrade');
-        setTabsHidden(true);
-      } else {
-        // Switching to latest - just do it and clear minimumVersion
-        isDirty.current = true;
-        updateSettingsForSource('userSettings', {
-          autoUpdatesChannel: 'latest',
-          minimumVersion: undefined
-        });
-        setSettingsData(prev_24 => ({
-          ...prev_24,
-          autoUpdatesChannel: 'latest',
-          minimumVersion: undefined
-        }));
-        logEvent('tengu_autoupdate_channel_changed', {
-          channel: 'latest' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-        });
-      }
-      return;
-    }
     if (setting_0.type === 'enum') {
       isDirty.current = true;
       const currentIndex = setting_0.options.indexOf(setting_0.value);
@@ -1562,7 +1300,7 @@ export function Config({
       setting_0.onChange(setting_0.options[nextIndex]!);
       return;
     }
-  }, [autoUpdaterDisabledReason, filteredSettingsItems, selectedIndex, settingsData?.autoUpdatesChannel, setTabsHidden]);
+  }, [filteredSettingsItems, selectedIndex, setTabsHidden]);
   const moveSelection = (delta: -1 | 1): void => {
     setShowThinkingWarning(false);
     const newIndex_1 = Math.max(0, Math.min(filteredSettingsItems.length - 1, selectedIndex + delta));
@@ -1673,7 +1411,7 @@ export function Config({
       }} onCancel={() => {
         setShowSubmenu(null);
         setTabsHidden(false);
-      }} showFastModeNotice={isFastModeEnabled() ? isFastMode && isFastModeSupportedByModel(mainLoopModel) && isFastModeAvailable() : false} />
+      }} showFastModeNotice={false} />
           <Text dimColor>
             <Byline>
               <KeyboardShortcutHint shortcut="Enter" action="confirm" />
@@ -1817,78 +1555,7 @@ export function Config({
               <ConfigurableShortcutHint action="confirm:no" context="Settings" fallback="Esc" description="cancel" />
             </Byline>
           </Text>
-        </> : showSubmenu === 'EnableAutoUpdates' ? <Dialog title="Enable Auto-Updates" onCancel={() => {
-      setShowSubmenu(null);
-      setTabsHidden(false);
-    }} hideBorder hideInputGuide>
-          {autoUpdaterDisabledReason?.type !== 'config' ? <>
-              <Text>
-                {autoUpdaterDisabledReason?.type === 'env' ? 'Auto-updates are controlled by an environment variable and cannot be changed here.' : 'Auto-updates are disabled in development builds.'}
-              </Text>
-              {autoUpdaterDisabledReason?.type === 'env' && <Text dimColor>
-                  Unset {autoUpdaterDisabledReason.envVar} to re-enable
-                  auto-updates.
-                </Text>}
-            </> : <Select options={[{
-        label: 'Enable with latest channel',
-        value: 'latest'
-      }, {
-        label: 'Enable with stable channel',
-        value: 'stable'
-      }]} onChange={(channel: string) => {
-        isDirty.current = true;
-        setShowSubmenu(null);
-        setTabsHidden(false);
-        saveGlobalConfig(current_24 => ({
-          ...current_24,
-          autoUpdates: true
-        }));
-        setGlobalConfig({
-          ...getGlobalConfig(),
-          autoUpdates: true
-        });
-        updateSettingsForSource('userSettings', {
-          autoUpdatesChannel: channel as 'latest' | 'stable',
-          minimumVersion: undefined
-        });
-        setSettingsData(prev_26 => ({
-          ...prev_26,
-          autoUpdatesChannel: channel as 'latest' | 'stable',
-          minimumVersion: undefined
-        }));
-        logEvent('tengu_autoupdate_enabled', {
-          channel: channel as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-        });
-      }} />}
-        </Dialog> : showSubmenu === 'ChannelDowngrade' ? <ChannelDowngradeDialog currentVersion={MACRO.VERSION} onChoice={(choice: ChannelDowngradeChoice) => {
-      setShowSubmenu(null);
-      setTabsHidden(false);
-      if (choice === 'cancel') {
-        // User cancelled - don't change anything
-        return;
-      }
-      isDirty.current = true;
-      // Switch to stable channel
-      const newSettings: {
-        autoUpdatesChannel: 'stable';
-        minimumVersion?: string;
-      } = {
-        autoUpdatesChannel: 'stable'
-      };
-      if (choice === 'stay') {
-        // User wants to stay on current version until stable catches up
-        newSettings.minimumVersion = MACRO.VERSION;
-      }
-      updateSettingsForSource('userSettings', newSettings);
-      setSettingsData(prev_27 => ({
-        ...prev_27,
-        ...newSettings
-      }));
-      logEvent('tengu_autoupdate_channel_changed', {
-        channel: 'stable' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        minimum_version_set: choice === 'stay'
-      });
-    }} /> : <Box flexDirection="column" gap={1} marginY={insideModal ? undefined : 1}>
+        </> : <Box flexDirection="column" gap={1} marginY={insideModal ? undefined : 1}>
           <SearchBox query={searchQuery} isFocused={isSearchMode && !headerFocused} isTerminalFocused={isTerminalFocused} cursorOffset={searchCursorOffset} placeholder="Search settings…" />
           <Box flexDirection="column">
             {filteredSettingsItems.length === 0 ? <Text dimColor italic>
@@ -1925,16 +1592,7 @@ export function Config({
                                 <NotifChannelLabel value={setting_2.value.toString()} />
                               </Text> : setting_2.id === 'defaultPermissionMode' ? <Text color={setting_2.value === 'fullAccess' ? getModeColor('fullAccess') : isSelected ? 'suggestion' : undefined}>
                                 {permissionModeTitle(setting_2.value as PermissionMode)}
-                              </Text> : setting_2.id === 'autoUpdatesChannel' && autoUpdaterDisabledReason ? <Box flexDirection="column">
-                                <Text color={isSelected ? 'suggestion' : undefined}>
-                                  disabled
-                                </Text>
-                                <Text dimColor>
-                                  (
-                                  {formatAutoUpdaterDisabledReason(autoUpdaterDisabledReason)}
-                                  )
-                                </Text>
-                              </Box> : <Text color={isSelected ? 'suggestion' : undefined}>
+                              </Text> : <Text color={isSelected ? 'suggestion' : undefined}>
                                 {setting_2.value.toString()}
                               </Text>}
                           </Box>

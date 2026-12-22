@@ -24,8 +24,8 @@ import { IT2_COMMAND, isInsideTmuxSync } from '../../utils/swarm/backends/detect
 import { ensureBackendsRegistered, getBackendByType, getCachedBackend } from '../../utils/swarm/backends/registry.js';
 import type { PaneBackendType } from '../../utils/swarm/backends/types.js';
 import { getSwarmSocketName, TMUX_COMMAND } from '../../utils/swarm/constants.js';
-import { addHiddenPaneId, removeHiddenPaneId, removeMemberFromTeam, setMemberMode, setMultipleMemberModes } from '../../utils/swarm/teamHelpers.js';
-import { listTasks, type Task, unassignTeammateTasks } from '../../utils/tasks.js';
+import { removeMemberFromTeam, setMemberMode, setMultipleMemberModes } from '../../utils/swarm/teamHelpers.js';
+import { listTasks, unassignTeammateTasks } from '../../utils/tasks.js';
 import { getTeammateStatuses, type TeammateStatus, type TeamSummary } from '../../utils/teamDiscovery.js';
 import { createModeSetRequestMessage, sendShutdownRequestToMailbox, writeToMailbox } from '../../utils/teammateMailbox.js';
 import { Dialog } from '../design-system/Dialog.js';
@@ -290,12 +290,6 @@ export function TeamsDialog({
   }
   return null;
 }
-type TeamDetailViewProps = {
-  teamName: string;
-  teammates: TeammateStatus[];
-  selectedIndex: number;
-  onCancel: () => void;
-};
 function TeamDetailView(t0) {
   const $ = _c(13);
   const {
@@ -347,10 +341,6 @@ function TeamDetailView(t0) {
   }
   return t5;
 }
-type TeammateListItemProps = {
-  teammate: TeammateStatus;
-  isSelected: boolean;
-};
 function TeammateListItem(t0) {
   const $ = _c(21);
   const {
@@ -425,11 +415,6 @@ function TeammateListItem(t0) {
   }
   return t8;
 }
-type TeammateDetailViewProps = {
-  teammate: TeammateStatus;
-  teamName: string;
-  onCancel: () => void;
-};
 function TeammateDetailView(t0) {
   const $ = _c(39);
   const {

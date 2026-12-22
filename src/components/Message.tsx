@@ -1,15 +1,12 @@
 import { c as _c } from "react-compiler-runtime";
 import { feature } from 'bun:bundle';
-import type { BetaContentBlock } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs';
-import type { ImageBlockParam, TextBlockParam, ThinkingBlockParam, ToolResultBlockParam, ToolUseBlockParam } from '@anthropic-ai/sdk/resources/index.mjs';
 import * as React from 'react';
 import type { Command } from '../commands.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { Box } from '../ink.js';
 import type { Tools } from '../Tool.js';
-import { type ConnectorTextBlock, isConnectorTextBlock } from '../types/connectorText.js';
 import type { AssistantMessage, AttachmentMessage as AttachmentMessageType, CollapsedReadSearchGroup as CollapsedReadSearchGroupType, GroupedToolUseMessage as GroupedToolUseMessageType, NormalizedUserMessage, ProgressMessage, SystemMessage, SystemSnipBoundaryMessage } from '../types/message.js';
-import { type AdvisorBlock, isAdvisorBlock } from '../utils/advisor.js';
+import { isAdvisorBlock } from '../utils/advisor.js';
 import { isFullscreenEnvEnabled } from '../utils/fullscreen.js';
 import { logError } from '../utils/log.js';
 import type { buildMessageLookups } from '../utils/messages.js';
@@ -22,6 +19,8 @@ import { AssistantToolUseMessage } from './messages/AssistantToolUseMessage.js';
 import { AttachmentMessage } from './messages/AttachmentMessage.js';
 import { CollapsedReadSearchContent } from './messages/CollapsedReadSearchContent.js';
 import { CompactBoundaryMessage } from './messages/CompactBoundaryMessage.js';
+import { FocusMarkerMessage } from './messages/FocusMarkerMessage.js';
+import { FocusSummaryMessage } from './messages/FocusSummaryMessage.js';
 import { GroupedToolUseContent } from './messages/GroupedToolUseContent.js';
 import { SystemTextMessage } from './messages/SystemTextMessage.js';
 import { UserImageMessage } from './messages/UserImageMessage.js';
@@ -243,6 +242,12 @@ function MessageImpl(t0: Props) {
           }
           return t2;
         }
+        if (message.subtype === "focus_marker") {
+          return <FocusMarkerMessage hiddenTurns={message.hiddenTurns} compacted={message.compacted} />;
+        }
+        if (message.subtype === "focus_summary") {
+          return <FocusSummaryMessage summary={message.summary} />;
+        }
         if (message.subtype === "microcompact_boundary") {
           return null;
         }
@@ -453,35 +458,6 @@ function AssistantMessageBlock(t0) {
     lastThinkingBlockId,
     advisorModel
   } = t0;
-  if (feature("CONNECTOR_TEXT")) {
-    if (isConnectorTextBlock(param)) {
-      let t1;
-      if ($[0] !== param.connector_text) {
-        t1 = {
-          type: "text",
-          text: param.connector_text
-        };
-        $[0] = param.connector_text;
-        $[1] = t1;
-      } else {
-        t1 = $[1];
-      }
-      let t2;
-      if ($[2] !== addMargin || $[3] !== onOpenRateLimitOptions || $[4] !== shouldShowDot || $[5] !== t1 || $[6] !== verbose || $[7] !== width) {
-        t2 = <AssistantTextMessage param={t1} addMargin={addMargin} shouldShowDot={shouldShowDot} verbose={verbose} width={width} onOpenRateLimitOptions={onOpenRateLimitOptions} />;
-        $[2] = addMargin;
-        $[3] = onOpenRateLimitOptions;
-        $[4] = shouldShowDot;
-        $[5] = t1;
-        $[6] = verbose;
-        $[7] = width;
-        $[8] = t2;
-      } else {
-        t2 = $[8];
-      }
-      return t2;
-    }
-  }
   switch (param.type) {
     case "tool_use":
       {

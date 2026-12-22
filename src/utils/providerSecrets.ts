@@ -1,16 +1,8 @@
-import type { ProviderPresetManifestEntry } from '../integrations/descriptors.js'
-// Import the preset manifest from the lightweight manifest module (it only
-// imports a compile-time type, so it pulls in zero descriptor data). The heavy
-// descriptor arrays live in integrationArtifacts.generated.js and are required
-// lazily below so that merely importing this module on the bootstrap startup
-// path (bootstrap -> providerConfig -> providerProfile -> providerSecrets) does
-// not eagerly evaluate the full descriptor graph.
-import { PROVIDER_PRESET_MANIFEST } from '../integrations/generated/integrationManifest.generated.js'
-
 // Manually-curated fallback. Kept defensive for legacy and OAuth/token
 // credential paths that either predate descriptors or are accepted by
 // provider-specific auth helpers outside setup.credentialEnvVars.
 const FALLBACK_SECRET_ENV_KEYS: readonly string[] = [
+  'OPENROUTER_API_KEY',
   'OPENAI_API_KEYS',
   'OPENAI_API_KEY',
   'OPENAI_AUTH_HEADER_VALUE',
@@ -24,59 +16,9 @@ const FALLBACK_SECRET_ENV_KEYS: readonly string[] = [
   'AIMLAPI_API_KEY',
 ]
 
-function readDescriptorCredentialEnvKeys(): readonly string[] {
-  const keys = new Set<string>()
-
-  const presets: readonly ProviderPresetManifestEntry[] = PROVIDER_PRESET_MANIFEST
-  for (const preset of presets) {
-    for (const key of preset.apiKeyEnvVars ?? []) {
-      if (key) keys.add(key)
-    }
-  }
-
-  // Lazy require so the descriptor graph is only evaluated on the first (and,
-  // thanks to getKnownProviderSecretEnvKeys's cache, only) call, rather than at
-  // module import time. Same pattern as the lazy requires in integrations/index.ts.
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const artifacts =
-    require('../integrations/generated/integrationArtifacts.generated.js') as typeof import('../integrations/generated/integrationArtifacts.generated.js')
-
-  const descriptorsWithSetup = [
-    ...artifacts.VENDOR_DESCRIPTORS,
-    ...artifacts.GATEWAY_DESCRIPTORS,
-    ...(artifacts.ANTHROPIC_PROXY_DESCRIPTORS as readonly { setup?: { credentialEnvVars?: readonly string[] } }[]),
-  ]
-  for (const descriptor of descriptorsWithSetup) {
-    for (const key of descriptor.setup?.credentialEnvVars ?? []) {
-      if (key) keys.add(key)
-    }
-
-    const validation = (descriptor as { validation?: { credentialEnvVars?: readonly string[] } }).validation
-    for (const key of validation?.credentialEnvVars ?? []) {
-      if (key) keys.add(key)
-    }
-  }
-
-  return [...keys]
-}
-
-let cachedKnownSecretKeys: readonly string[] | null = null
-
-/**
- * Every environment variable name that the integration registry declares as
- * holding a provider credential. Used to decide which display values must be
- * redacted. Derived from PROVIDER_PRESET_MANIFEST plus descriptor setup and
- * validation metadata so adding a new provider cannot silently create an
- * unredacted path.
- */
+/** Variáveis cujo valor precisa ser mascarado antes de aparecer na tela. */
 export function getKnownProviderSecretEnvKeys(): readonly string[] {
-  if (cachedKnownSecretKeys) return cachedKnownSecretKeys
-  const merged = new Set<string>(FALLBACK_SECRET_ENV_KEYS)
-  for (const key of readDescriptorCredentialEnvKeys()) {
-    merged.add(key)
-  }
-  cachedKnownSecretKeys = Object.freeze([...merged])
-  return cachedKnownSecretKeys
+  return FALLBACK_SECRET_ENV_KEYS
 }
 
 // Secret sources are intentionally open: a provider can declare new credential

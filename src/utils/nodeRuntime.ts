@@ -1,5 +1,7 @@
+import { satisfies } from './semver.js'
+
 export const MIN_NODE_MAJOR = 22
-export const MIN_NODE_VERSION = '22.0.0'
+export const MIN_NODE_VERSION = '22.19.0'
 export const MIN_NODE_ENGINE_RANGE = `>=${MIN_NODE_VERSION}`
 
 export type NodeVersionCheckResult =
@@ -35,16 +37,16 @@ export function checkSupportedNodeVersion(
       ok: false,
       version,
       major,
-      message: `Could not parse Node.js version: ${version}. OpenClaude requires Node.js ${MIN_NODE_ENGINE_RANGE}.`,
+      message: `Could not parse Node.js version: ${version}. HuberClaude requires Node.js ${MIN_NODE_ENGINE_RANGE}.`,
     }
   }
 
-  if (major < MIN_NODE_MAJOR) {
+  if (!satisfies(version, MIN_NODE_ENGINE_RANGE)) {
     return {
       ok: false,
       version,
       major,
-      message: `Detected ${version}. OpenClaude requires Node.js ${MIN_NODE_ENGINE_RANGE}. Install Node ${MIN_NODE_MAJOR} LTS or newer, then reinstall/re-run OpenClaude.`,
+      message: `Detected ${version}. HuberClaude requires Node.js ${MIN_NODE_ENGINE_RANGE}. Install Node ${MIN_NODE_VERSION} or newer, then reinstall/re-run HuberClaude.`,
     }
   }
 

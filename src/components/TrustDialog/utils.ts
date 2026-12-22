@@ -5,6 +5,7 @@ import {
 } from 'src/utils/settings/settings.js'
 import type { SettingsJson } from 'src/utils/settings/types.js'
 import { BASH_TOOL_NAME } from '../../tools/BashTool/toolName.js'
+import { toCanonicalEnvName } from '../../utils/envRebrand.js'
 import { SAFE_ENV_VARS } from '../../utils/managedEnvConstants.js'
 import { getPermissionRulesForSource } from '../../utils/permissions/permissionsLoader.js'
 
@@ -166,60 +167,6 @@ export function getApiKeyHelperSources(): string[] {
 }
 
 /**
- * Check if settings have AWS commands configured
- */
-function hasAwsCommands(settings: SettingsJson | null): boolean {
-  return !!(settings?.awsAuthRefresh || settings?.awsCredentialExport)
-}
-
-/**
- * Get which setting sources have AWS commands configured.
- * Returns an array of file paths that have awsAuthRefresh or awsCredentialExport.
- */
-export function getAwsCommandsSources(): string[] {
-  const sources: string[] = []
-
-  const projectSettings = getSettingsForSource('projectSettings')
-  if (hasAwsCommands(projectSettings)) {
-    sources.push(projectSettingsPath())
-  }
-
-  const localSettings = getSettingsForSource('localSettings')
-  if (hasAwsCommands(localSettings)) {
-    sources.push(localSettingsPath())
-  }
-
-  return sources
-}
-
-/**
- * Check if settings have GCP commands configured
- */
-function hasGcpCommands(settings: SettingsJson | null): boolean {
-  return !!settings?.gcpAuthRefresh
-}
-
-/**
- * Get which setting sources have GCP commands configured.
- * Returns an array of file paths that have gcpAuthRefresh.
- */
-export function getGcpCommandsSources(): string[] {
-  const sources: string[] = []
-
-  const projectSettings = getSettingsForSource('projectSettings')
-  if (hasGcpCommands(projectSettings)) {
-    sources.push(projectSettingsPath())
-  }
-
-  const localSettings = getSettingsForSource('localSettings')
-  if (hasGcpCommands(localSettings)) {
-    sources.push(localSettingsPath())
-  }
-
-  return sources
-}
-
-/**
  * Check if settings have dangerous environment variables configured.
  * Any env var NOT in SAFE_ENV_VARS is considered dangerous.
  */
@@ -227,9 +174,10 @@ function hasDangerousEnvVars(settings: SettingsJson | null): boolean {
   if (!settings?.env) {
     return false
   }
-  return Object.keys(settings.env).some(
-    key => !SAFE_ENV_VARS.has(key.toUpperCase()),
-  )
+  return Object.keys(settings.env).some(key => {
+    const upper = key.toUpperCase()
+    return !SAFE_ENV_VARS.has(toCanonicalEnvName(upper) ?? upper)
+  })
 }
 
 /**

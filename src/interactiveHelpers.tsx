@@ -1,9 +1,8 @@
-import { feature } from 'bun:bundle';
 import { appendFileSync } from 'fs';
 import React from 'react';
 import { logEvent } from 'src/services/analytics/index.js';
-import { gracefulShutdown, gracefulShutdownSync } from 'src/utils/gracefulShutdown.js';
-import { type ChannelEntry, getAllowedChannels, setSessionTrustAccepted, setStatsStore } from './bootstrap/state.js';
+import { gracefulShutdown } from 'src/utils/gracefulShutdown.js';
+import { type ChannelEntry, setSessionTrustAccepted, setStatsStore } from './bootstrap/state.js';
 import type { Command } from './commands.js';
 import { createStatsStore, type StatsStore } from './context/stats.js';
 import { getSystemContext } from './context.js';
@@ -12,27 +11,21 @@ import { isSynchronizedOutputSupported } from './ink/terminal.js';
 import type { RenderOptions, Root, TextProps } from './ink.js';
 import { KeybindingSetup } from './keybindings/KeybindingProviderSetup.js';
 import { startDeferredPrefetches } from './main.js';
-import { checkGate_CACHED_OR_BLOCKING, initializeGrowthBook, resetGrowthBook } from './services/analytics/growthbook.js';
-import { isQualifiedForGrove } from './services/api/grove.js';
+import { initializeGrowthBook, resetGrowthBook } from './services/analytics/growthbook.js';
 import { handleMcpjsonServerApprovals } from './services/mcpServerApproval.js';
 import { AppStateProvider } from './state/AppState.js';
 import { onChangeAppState } from './state/onChangeAppState.js';
-import { normalizeApiKeyForConfig } from './utils/authPortable.js';
 import { getExternalClaudeMdIncludes, getMemoryFiles, shouldShowClaudeMdExternalIncludesWarning } from './utils/claudemd.js';
-import { checkHasTrustDialogAccepted, getCustomApiKeyStatus, getGlobalConfig, saveGlobalConfig } from './utils/config.js';
+import { checkHasTrustDialogAccepted, getGlobalConfig, saveGlobalConfig } from './utils/config.js';
 import { getRequiredSetupScreens } from './utils/setupScreenGates.js';
-import { updateDeepLinkTerminalPreference } from './utils/deepLink/terminalPreference.js';
-import { isEnvTruthy, isRunningOnHomespace } from './utils/envUtils.js';
+import { isEnvTruthy } from './utils/envUtils.js';
 import { type FpsMetrics, FpsTracker } from './utils/fpsTracker.js';
 import { updateGithubRepoPathMapping } from './utils/githubRepoPathMapping.js';
 import { applyConfigEnvironmentVariables } from './utils/managedEnv.js';
-import { usesAnthropicAccountFlow } from './utils/model/providers.js';
 import { showDangerousModePromptIfNeeded } from './utils/permissions/dangerousModePromptFlow.js';
 import type { PermissionMode } from './utils/permissions/PermissionMode.js';
 import { getBaseRenderOptions } from './utils/renderOptions.js';
-import { registerDevChannels } from './utils/devChannelRegistration.js';
 import { getSettingsWithAllErrors } from './utils/settings/allErrors.js';
-import { hasAutoModeOptIn } from './utils/settings/settings.js';
 export function completeOnboarding(): void {
   saveGlobalConfig(current => ({
     ...current,
@@ -105,13 +98,12 @@ export async function renderAndRun(root: Root, element: React.ReactNode): Promis
   await root.waitUntilExit();
   await gracefulShutdown(0);
 }
-export async function showSetupScreens(root: Root, permissionMode: PermissionMode, allowDangerouslySkipPermissions: boolean, commands?: Command[], claudeInChrome?: boolean, devChannels?: ChannelEntry[]): Promise<boolean> {
+export async function showSetupScreens(root: Root, permissionMode: PermissionMode, allowDangerouslySkipPermissions: boolean, commands?: Command[], devChannels?: ChannelEntry[]): Promise<boolean> {
   if (process.env.NODE_ENV === 'test' || isEnvTruthy(false) || process.env.IS_DEMO // Skip onboarding in demo mode
   ) {
     return false;
   }
 
-  const usesAnthropicSetup = usesAnthropicAccountFlow();
   const config = getGlobalConfig();
   let onboardingShown = false;
 
@@ -145,10 +137,9 @@ export async function showSetupScreens(root: Root, permissionMode: PermissionMod
   // before the REPL mounts; Esc exits.
   const {
     applyOpenRouterConfigToEnv,
-    resolveActiveProviderApiKey,
-    setActiveProvider
+    resolveOpenRouterApiKey
   } = await import('./utils/openclaudeConfig.js');
-  if (!resolveActiveProviderApiKey()) {
+  if (!resolveOpenRouterApiKey()) {
     const {
       Login
     } = await import('./commands/login/login.js');
@@ -156,8 +147,6 @@ export async function showSetupScreens(root: Root, permissionMode: PermissionMod
     if (!configured) {
       return exitWithError(root, 'HuberClaude needs an OpenRouter API key. Run huberclaude again to configure it.');
     }
-    // The key just entered is an OpenRouter key, so start on OpenRouter.
-    setActiveProvider('openrouter');
   }
   applyOpenRouterConfigToEnv();
 
@@ -223,9 +212,6 @@ export async function showSetupScreens(root: Root, permissionMode: PermissionMod
   // Track current repo path for teleport directory switching (fire-and-forget)
   // This must happen AFTER trust to prevent untrusted directories from poisoning the mapping
   void updateGithubRepoPathMapping();
-  if (feature('LODESTONE')) {
-    updateDeepLinkTerminalPreference();
-  }
 
   // Apply full environment variables after trust dialog is accepted OR in bypass mode
   // In bypass mode (CI/CD, automation), we trust the environment so apply all variables
@@ -238,121 +224,8 @@ export async function showSetupScreens(root: Root, permissionMode: PermissionMod
   // Defer to next tick so the OTel dynamic import resolves after first render
   // instead of during the pre-render microtask queue.
   setImmediate(() => initializeTelemetryAfterTrust());
-  if (await isQualifiedForGrove()) {
-    const {
-      GroveDialog
-    } = await import('src/components/grove/Grove.js');
-    const decision = await showSetupDialog<string>(root, done => <GroveDialog showIfAlreadyViewed={false} location={onboardingShown ? 'onboarding' : 'policy_update_modal'} onDone={done} />);
-    if (decision === 'escape') {
-      logEvent('tengu_grove_policy_exited', {});
-      gracefulShutdownSync(0);
-      return false;
-    }
-  }
-
-  // Check for custom API key
-  // On homespace, ANTHROPIC_API_KEY is preserved in process.env for child
-  // processes but ignored by Claude Code itself (see auth.ts).
-  if (usesAnthropicSetup && process.env.ANTHROPIC_API_KEY && !isRunningOnHomespace()) {
-    const customApiKeyTruncated = normalizeApiKeyForConfig(process.env.ANTHROPIC_API_KEY);
-    const keyStatus = getCustomApiKeyStatus(customApiKeyTruncated);
-    if (keyStatus === 'new') {
-      const {
-        ApproveApiKey
-      } = await import('./components/ApproveApiKey.js');
-      await showSetupDialog<boolean>(root, done => <ApproveApiKey customApiKeyTruncated={customApiKeyTruncated} onDone={done} />, {
-        onChangeAppState
-      });
-    }
-  }
   await showDangerousModePromptIfNeeded(root, permissionMode, allowDangerouslySkipPermissions, showSetupDialog);
-  if (feature('TRANSCRIPT_CLASSIFIER')) {
-    // Only show the opt-in dialog if auto mode actually resolved — if the
-    // gate denied it (org not allowlisted, settings disabled), showing
-    // consent for an unavailable feature is pointless. The
-    // verifyAutoModeGateAccess notification will explain why instead.
-    if (permissionMode === 'auto' && !hasAutoModeOptIn()) {
-      const {
-        AutoModeOptInDialog
-      } = await import('./components/AutoModeOptInDialog.js');
-      await showSetupDialog(root, done => <AutoModeOptInDialog onAccept={done} onDecline={() => gracefulShutdownSync(1)} declineExits />);
-    }
-  }
 
-  // --dangerously-load-development-channels confirmation. On accept, append
-  // dev channels to any --channels list already set in main.tsx. The OAuth,
-  // org-policy, and allowlist gates in gateChannelServer() are upstream of
-  // this flag — users without a Claude.ai OAuth token or whose managed org
-  // has not set channelsEnabled: true are blocked before the allowlist
-  // check runs. This flag only skips the allowlist gate for development
-  // entries, not the auth or policy gates.
-  if (feature('KAIROS') || feature('KAIROS_CHANNELS')) {
-    // gateChannelServer and ChannelsNotice read tengu_harbor after this
-    // function returns. A cold disk cache (fresh install, or first run after
-    // the flag was added server-side) defaults to false and silently drops
-    // channel notifications for the whole session — gh#37026.
-    // checkGate_CACHED_OR_BLOCKING returns immediately if disk already says
-    // true; only blocks on a cold/stale-false cache (awaits the same memoized
-    // initializeGrowthBook promise fired earlier). Also warms the
-    // isChannelsEnabled() check in the dev-channels dialog below.
-    if (getAllowedChannels().length > 0 || (devChannels?.length ?? 0) > 0) {
-      await checkGate_CACHED_OR_BLOCKING('tengu_harbor');
-    }
-    if (devChannels && devChannels.length > 0) {
-      // gateChannelServer() still enforces the OAuth and org-policy gates
-      // upstream of the allowlist check. Users without a Claude.ai OAuth
-      // token or whose managed org has not set channelsEnabled: true are
-      // blocked before reaching this flag. This flag only bypasses the
-      // allowlist gate for dev entries, so a non-OAuth session passing
-      // --dangerously-load-development-channels will still fail at the
-      // auth gate with no visible error. The dialog must always show when
-      // the flag is passed and `isChannelsEnabled()` is true — only
-      // explicit user acceptance enables the dev entries.
-      //
-      // Skip the dialog only when the channels feature itself is
-      // disabled (`isChannelsEnabled()` returns false). In that case
-      // dev entries are still registered so `ChannelsNotice` can
-      // render the blocked branch with them named; the dialog is
-      // omitted because acceptance would be moot.
-      const { isChannelsEnabled } = await import(
-        './services/mcp/channelAllowlist.js'
-      )
-      if (!isChannelsEnabled()) {
-        // Channels feature is unavailable. Still register the dev
-        // entries so ChannelsNotice renders the blocked branch with
-        // them named — but do not show the dialog since acceptance
-        // would be moot. This preserves the previous behavior for the
-        // genuinely-disabled case.
-        registerDevChannels(devChannels)
-      } else {
-        const {
-          DevChannelsDialog,
-        } = await import('./components/DevChannelsDialog.js')
-        await showSetupDialog(
-          root,
-          done => (
-            <DevChannelsDialog
-              channels={devChannels}
-              onAccept={() => {
-                // Mark dev entries per-entry so the allowlist bypass doesn't leak
-                // to --channels entries when both flags are passed.
-                registerDevChannels(devChannels)
-                void done()
-              }}
-            />
-          ),
-        )
-      }
-    }
-  }
-
-  // Show Chrome onboarding for first-time Claude in Chrome users
-  if (claudeInChrome && !getGlobalConfig().hasCompletedClaudeInChromeOnboarding) {
-    const {
-      ClaudeInChromeOnboarding
-    } = await import('./components/ClaudeInChromeOnboarding.js');
-    await showSetupDialog(root, done => <ClaudeInChromeOnboarding onDone={done} />);
-  }
   return onboardingShown;
 }
 export function getRenderContext(exitOnCtrlC: boolean): {
@@ -375,7 +248,7 @@ export function getRenderContext(exitOnCtrlC: boolean): {
   // offline analysis by bench/repl-scroll.ts. Captures the full TUI
   // render pipeline (yoga → screen buffer → diff → optimize → stdout)
   // so perf work on any phase can be validated against real user flows.
-  const frameTimingLogPath = process.env.CLAUDE_CODE_FRAME_TIMING_LOG;
+  const frameTimingLogPath = process.env.OPENCLAUDE_FRAME_TIMING_LOG;
   return {
     getFpsMetrics: () => fpsTracker.getMetrics(),
     stats,

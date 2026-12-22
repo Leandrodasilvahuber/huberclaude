@@ -5,9 +5,10 @@
  *
  *   "auto"      (default) — try providers in priority order, fall through on failure
  *   "custom"    — use WEB_SEARCH_API / WEB_PROVIDER preset only (fail loudly)
- *   "ollama"    — use Ollama local/hosted Web Search API only (fail loudly)
  *   "firecrawl" — use Firecrawl only (fail loudly)
  *   "tavily"    — use Tavily only (fail loudly)
+ *   "anysearch" — use AnySearch only, with an optional API key (fail loudly)
+ *   "keenable"  — use Keenable only, with an optional API key (fail loudly)
  *   "exa"       — use Exa only (fail loudly): the keyed API when EXA_API_KEY
  *                 is set, otherwise the keyless free tier
  *   "you"       — use You.com only (fail loudly)
@@ -17,13 +18,13 @@
  *   "mojeek"    — use Mojeek only (fail loudly)
  *   "linkup"    — use Linkup only (fail loudly)
  *   "ddg"       — use DuckDuckGo only (fail loudly)
- *   "native"    — use Anthropic native / Codex only (fail loudly)
  *
  * "auto" mode is the only mode that silently falls through to the next provider.
  * All other modes throw on failure — no silent backend switching.
  *
  * NOTE: "custom" is NOT included in the "auto" fallback chain.
  *       It is only used when WEB_SEARCH_PROVIDER=custom is explicitly selected.
+ *       Neither is "anysearch".
  */
 
 import type { SearchInput, SearchProvider } from './types.js'
@@ -33,6 +34,8 @@ import { customProvider } from './custom.js'
 import { duckduckgoProvider } from './duckduckgo.js'
 import { firecrawlProvider } from './firecrawl.js'
 import { tavilyProvider } from './tavily.js'
+import { anysearchProvider } from './anysearch.js'
+import { keenableProvider } from './keenable.js'
 import { exaProvider } from './exa.js'
 import { exaFreeProvider } from './exaFree.js'
 import { youProvider } from './you.js'
@@ -41,7 +44,6 @@ import { braveProvider } from './brave.js'
 import { bingProvider } from './bing.js'
 import { mojeekProvider } from './mojeek.js'
 import { linkupProvider } from './linkup.js'
-import { ollamaProvider } from './ollama.js'
 
 export { type SearchInput, type SearchProvider, type ProviderOutput, type SearchHit } from './types.js'
 export { applyDomainFilters, safeHostname, hostMatchesDomain } from './types.js'
@@ -50,7 +52,7 @@ export { extractHits } from './custom.js'
 // ---------------------------------------------------------------------------
 // All registered providers — order matters for auto mode
 // ---------------------------------------------------------------------------
-// Priority: exa → ollama → firecrawl → tavily → you → jina → brave → bing → mojeek → linkup → exa-free → ddg
+// Priority: exa → firecrawl → tavily → you → jina → brave → bing → mojeek → linkup → exa-free → ddg
 // Exa is the default search backend: the keyed API leads the chain whenever
 // EXA_API_KEY is set. Any other backend the user configured with a key comes
 // next, so an explicit setup still beats a free tier. The keyless Exa free
@@ -65,7 +67,6 @@ export { extractHits } from './custom.js'
 
 const ALL_PROVIDERS: SearchProvider[] = [
   exaProvider,
-  ollamaProvider,
   firecrawlProvider,
   tavilyProvider,
   youProvider,
@@ -89,10 +90,11 @@ export function getAvailableProviders(): SearchProvider[] {
 export type ProviderMode =
   | 'auto'
   | 'custom'
-  | 'ollama'
   | 'firecrawl'
   | 'ddg'
   | 'tavily'
+  | 'anysearch'
+  | 'keenable'
   | 'exa'
   | 'you'
   | 'jina'
@@ -100,14 +102,14 @@ export type ProviderMode =
   | 'bing'
   | 'mojeek'
   | 'linkup'
-  | 'native'
 
 const PROVIDER_BY_NAME: Record<string, SearchProvider> = {
   custom: customProvider,
-  ollama: ollamaProvider,
   firecrawl: firecrawlProvider,
   ddg: duckduckgoProvider,
   tavily: tavilyProvider,
+  anysearch: anysearchProvider,
+  keenable: keenableProvider,
   exa: exaProvider,
   you: youProvider,
   jina: jinaProvider,
@@ -117,7 +119,7 @@ const PROVIDER_BY_NAME: Record<string, SearchProvider> = {
   linkup: linkupProvider,
 }
 
-const VALID_MODES = new Set<string>(Object.keys(PROVIDER_BY_NAME).concat(['auto', 'native']))
+const VALID_MODES = new Set<string>(Object.keys(PROVIDER_BY_NAME).concat('auto'))
 
 export function getProviderMode(): ProviderMode {
   const raw = process.env.WEB_SEARCH_PROVIDER ?? 'auto'
@@ -133,9 +135,6 @@ export function getProviderMode(): ProviderMode {
 export function getProviderChain(mode: ProviderMode): SearchProvider[] {
   if (mode === 'auto') {
     return ALL_PROVIDERS.filter(p => p.isConfigured())
-  }
-  if (mode === 'native') {
-    return []
   }
   if (mode === 'exa' && !exaProvider.isConfigured() && exaFreeProvider.isConfigured()) {
     return [exaFreeProvider]
@@ -161,9 +160,7 @@ export async function runSearch(
 
   if (chain.length === 0) {
     throw new Error(
-      mode === 'native'
-        ? 'Native web search requires firstParty/vertex/foundry provider.'
-        : `No search providers available for mode "${mode}". Check your env vars.`,
+      `No search providers available for mode "${mode}". Check your env vars.`,
     )
   }
 
@@ -174,7 +171,7 @@ export async function runSearch(
   let filteredEmptyOutput: ProviderOutput | undefined
 
   // Explicit provider mode: fail fast if the provider isn't configured
-  if (mode !== 'auto' && mode !== 'native') {
+  if (mode !== 'auto') {
     const provider = chain[0]
     if (provider && !provider.isConfigured()) {
       throw new Error(

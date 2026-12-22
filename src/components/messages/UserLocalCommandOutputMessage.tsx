@@ -7,9 +7,6 @@ import { extractTag } from '../../utils/messages.js';
 import { Markdown } from '../Markdown.js';
 import FullWidthRow from '../design-system/FullWidthRow.js';
 import { MessageResponse } from '../MessageResponse.js';
-type Props = {
-  content: string;
-};
 export function UserLocalCommandOutputMessage(t0) {
   const $ = _c(4);
   const {

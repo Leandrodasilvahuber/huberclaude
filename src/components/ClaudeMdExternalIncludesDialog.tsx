@@ -32,7 +32,7 @@ function getUserClaudeMdDisplayPath(): string {
   return getDisplayPath(join(getClaudeConfigHomeDir(), 'CLAUDE.md'));
 }
 export function ClaudeMdExternalIncludesDialog(t0: Props) {
-  const $ = _c(18);
+  _c(18);
   const { onDone, isStandaloneDialog, externalIncludes, scope } = t0;
   React.useEffect(_temp, []);
   const handleSelection = React.useCallback((value: 'yes' | 'no') => {
@@ -63,7 +63,7 @@ export function ClaudeMdExternalIncludesDialog(t0: Props) {
           ))}
         </Box>
       )}
-      <Text dimColor={true}>Important: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks{" "}<Link url="https://code.claude.com/docs/en/security" />{" "}</Text>
+      <Text dimColor={true}>Important: Only use HuberClaude with files you trust. Accessing untrusted files may pose security risks{" "}<Link url="https://github.com/Leandrodasilvahuber/huberclaude" />{" "}</Text>
       <Select options={[
         { label: "Yes, allow external imports", value: "yes" },
         { label: "No, disable external imports", value: "no" },

@@ -3,7 +3,7 @@ import { feature } from 'bun:bundle';
 import { plot as asciichart } from 'asciichart';
 import chalk from 'chalk';
 import figures from 'figures';
-import React, { Suspense, use, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, use, useEffect, useMemo, useState } from 'react';
 import { stripVTControlCharacters as stripAnsi } from 'node:util';
 import type { CommandResultDisplay } from '../commands.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
@@ -98,7 +98,7 @@ export function Stats(t0: Props): React.ReactNode {
   const allTimePromise: Promise<StatsResult> = t1;
   let t2;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Box marginTop={1}><Spinner /><Text> Loading your OpenClaude stats…</Text></Box>;
+    t2 = <Box marginTop={1}><Spinner /><Text> Loading your HuberClaude stats…</Text></Box>;
     $[1] = t2;
   } else {
     t2 = $[1];
@@ -246,7 +246,7 @@ function StatsContent(t0: StatsContentProps): React.ReactNode {
   if (allTimeResult.type === "empty") {
     let t7;
     if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
-      t7 = <Box marginTop={1}><Text color="warning">No stats available yet. Start using OpenClaude!</Text></Box>;
+      t7 = <Box marginTop={1}><Text color="warning">No stats available yet. Start using HuberClaude!</Text></Box>;
       $[15] = t7;
     } else {
       t7 = $[15];

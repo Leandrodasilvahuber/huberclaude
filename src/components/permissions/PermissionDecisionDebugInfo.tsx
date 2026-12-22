@@ -2,12 +2,12 @@ import { c as _c } from "react-compiler-runtime";
 import { feature } from 'bun:bundle';
 import chalk from 'chalk';
 import figures from 'figures';
-import React, { useMemo } from 'react';
+import React from 'react';
 import { Ansi, Box, color, Text, useTheme } from '../../ink.js';
 import { useAppState } from '../../state/AppState.js';
 import type { PermissionMode } from '../../utils/permissions/PermissionMode.js';
 import { permissionModeTitle } from '../../utils/permissions/PermissionMode.js';
-import type { PermissionDecision, PermissionDecisionReason } from '../../utils/permissions/PermissionResult.js';
+import type { PermissionDecisionReason } from '../../utils/permissions/PermissionResult.js';
 import { extractRules } from '../../utils/permissions/PermissionUpdate.js';
 import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js';
 import { permissionRuleValueToString } from '../../utils/permissions/permissionRuleParser.js';
@@ -21,7 +21,7 @@ type PermissionDecisionInfoItemProps = {
 function decisionReasonDisplayString(decisionReason: PermissionDecisionReason & {
   type: Exclude<PermissionDecisionReason['type'], 'subcommandResults'>;
 }): string {
-  if ((feature('BASH_CLASSIFIER') || feature('TRANSCRIPT_CLASSIFIER')) && decisionReason.type === 'classifier') {
+  if ((feature('BASH_CLASSIFIER')) && decisionReason.type === 'classifier') {
     return `${chalk.bold(decisionReason.classifier)} classifier: ${decisionReason.reason}`;
   }
   switch (decisionReason.type) {
@@ -185,10 +185,6 @@ function SuggestedRules(t0: {
 function _temp(rule) {
   return chalk.bold(permissionRuleValueToString(rule));
 }
-type Props = {
-  permissionResult: PermissionDecision;
-  toolName?: string; // Filter unreachable rules to this tool
-};
 
 // Helper function to extract directories from permission updates
 function extractDirectories(updates: PermissionUpdate[] | undefined): string[] {

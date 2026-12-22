@@ -53,7 +53,7 @@ function warnInvalidQueryTimeout(
 }
 
 function defaultWarnLogger(message: string): void {
-  console.warn(`[OpenClaude] ${message}`)
+  console.warn(`[HuberClaude] ${message}`)
 }
 
 /** Normalize a persisted query idle timeout, preserving the five-minute default. */

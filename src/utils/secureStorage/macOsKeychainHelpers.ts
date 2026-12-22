@@ -17,7 +17,6 @@
 import { createHash } from 'crypto'
 import { homedir, userInfo } from 'os'
 import { resolve } from 'path'
-import { getOauthConfig } from 'src/constants/oauth.js'
 import {
   getClaudeConfigHomeDir,
   resolveClaudeConfigHomeDir,
@@ -51,7 +50,7 @@ export function getSecureStorageServiceName(
   const dirHash = isDefaultDir
     ? ''
     : `-${createHash('sha256').update(normalizedConfigDir).digest('hex').substring(0, 8)}`
-  return `OpenClaude${getOauthConfig().OAUTH_FILE_SUFFIX}${serviceSuffix}${dirHash}`
+  return `HuberClaude${serviceSuffix}${dirHash}`
 }
 
 export function getMacOsKeychainStorageServiceName(

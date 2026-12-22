@@ -1,23 +1,9 @@
 import type { Anthropic } from '@anthropic-ai/sdk'
-import { importOptionalRuntimeModule } from '../utils/optionalRuntimeModule.js'
 import type { BetaMessageParam as MessageParam } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
-// @aws-sdk/client-bedrock-runtime is imported dynamically in countTokensWithBedrock()
-// to defer ~279KB of AWS SDK code until a Bedrock call is actually made
-import type { CountTokensCommandInput } from '@aws-sdk/client-bedrock-runtime'
-import { getAPIProvider } from 'src/utils/model/providers.js'
-import { VERTEX_COUNT_TOKENS_ALLOWED_BETAS } from '../constants/betas.js'
 import type { Attachment } from '../utils/attachments.js'
-import { getModelBetas } from '../utils/betas.js'
-import { getVertexRegionForModel, isEnvTruthy } from '../utils/envUtils.js'
 import { logError } from '../utils/log.js'
 import { normalizeAttachmentForAPI } from '../utils/messages.js'
 import {
-  createBedrockRuntimeClient,
-  getInferenceProfileBackingModel,
-  isFoundationModel,
-} from '../utils/model/bedrock.js'
-import {
-  getDefaultSonnetModel,
   getMainLoopModel,
   getSmallFastModel,
   normalizeModelStringForAPI,
@@ -151,19 +137,7 @@ export async function countMessagesTokensWithAPI(
   return withTokenCountVCR(messages, tools, async () => {
     try {
       const model = getMainLoopModel()
-      const betas = getModelBetas(model)
       const containsThinking = hasThinkingBlocks(messages)
-
-      if (getAPIProvider() === 'bedrock') {
-        // @anthropic-sdk/bedrock-sdk doesn't support countTokens currently
-        return countTokensWithBedrock({
-          model: normalizeModelStringForAPI(model),
-          messages,
-          tools,
-          betas,
-          containsThinking,
-        })
-      }
 
       const anthropic = await getAnthropicClient({
         maxRetries: 1,
@@ -178,17 +152,11 @@ export async function countMessagesTokensWithAPI(
         }
       ).beta?.messages
 
-      const filteredBetas =
-        getAPIProvider() === 'vertex'
-          ? betas.filter(b => VERTEX_COUNT_TOKENS_ALLOWED_BETAS.has(b))
-          : betas
-
       return countMessagesTokensWithClient({
         messagesClient,
         model,
         messages,
         tools,
-        filteredBetas,
         containsThinking,
       })
     } catch (error) {
@@ -203,14 +171,12 @@ async function countMessagesTokensWithClient({
   model,
   messages,
   tools,
-  filteredBetas,
   containsThinking,
 }: {
   messagesClient: CountTokensMessagesClient | undefined
   model: string
   messages: Anthropic.Beta.Messages.BetaMessageParam[]
   tools: Anthropic.Beta.Messages.BetaToolUnion[]
-  filteredBetas: string[]
   containsThinking: boolean
 }): Promise<number | null> {
   if (typeof messagesClient?.countTokens !== 'function') {
@@ -224,7 +190,6 @@ async function countMessagesTokensWithClient({
       // to get an accurate tool token count.
       messages.length > 0 ? messages : [{ role: 'user', content: 'foo' }],
     tools,
-    ...(filteredBetas.length > 0 && { betas: filteredBetas }),
     // Enable thinking if messages contain thinking blocks
     ...(containsThinking && {
       thinking: {
@@ -469,26 +434,12 @@ export async function countTokensViaHaikuFallback(
   // Check if messages contain thinking blocks
   const containsThinking = hasThinkingBlocks(messages)
 
-  // If we're on Vertex and using global region, always use Sonnet since Haiku is not available there.
-  const isVertexGlobalEndpoint =
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) &&
-    getVertexRegionForModel(getSmallFastModel()) === 'global'
-  // If we're on Bedrock with thinking blocks, use Sonnet since Haiku 3.5 doesn't support thinking
-  const isBedrockWithThinking =
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) && containsThinking
-  // If we're on Vertex with thinking blocks, use Sonnet since Haiku 3.5 doesn't support thinking
-  const isVertexWithThinking =
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) && containsThinking
   // Otherwise always use Haiku - Haiku 4.5 supports thinking blocks.
   // WARNING: if you change this to use a non-Haiku model, this request will fail in 1P unless it uses getCLISyspromptPrefix.
   // Note: We don't need Sonnet for tool_reference blocks because we strip them via
   // stripToolSearchFieldsFromMessages() before sending.
-  // Use getSmallFastModel() to respect ANTHROPIC_SMALL_FAST_MODEL env var for Bedrock users
-  // with global inference profiles (see issue #10883).
   const model =
-    isVertexGlobalEndpoint || isBedrockWithThinking || isVertexWithThinking
-      ? getDefaultSonnetModel()
-      : getSmallFastModel()
+    getSmallFastModel()
   const anthropic = await getAnthropicClient({
     maxRetries: 1,
     model,
@@ -504,21 +455,12 @@ export async function countTokensViaHaikuFallback(
       ? (normalizedMessages as MessageParam[])
       : [{ role: 'user', content: 'count' }]
 
-  const betas = getModelBetas(model)
-  // Filter betas for Vertex - some betas (like web-search) cause 400 errors
-  // on certain Vertex endpoints. See issue #10789.
-  const filteredBetas =
-    getAPIProvider() === 'vertex'
-      ? betas.filter(b => VERTEX_COUNT_TOKENS_ALLOWED_BETAS.has(b))
-      : betas
-
   // biome-ignore lint/plugin: token counting needs specialized parameters (thinking, betas) that sideQuery doesn't support
   const response = await anthropic.beta.messages.create({
     model: normalizeModelStringForAPI(model),
     max_tokens: containsThinking ? TOKEN_COUNT_MAX_TOKENS : 1,
     messages: messagesToSend,
     tools: tools.length > 0 ? tools : undefined,
-    ...(filteredBetas.length > 0 && { betas: filteredBetas }),
     metadata: getAPIMetadata(),
     ...getExtraBodyParams(),
     // Enable thinking if messages contain thinking blocks
@@ -582,13 +524,16 @@ export function roughTokenCountEstimationForMessage(message: {
   return 0
 }
 
+type ToolResultContentBlock = Exclude<
+  Anthropic.ToolResultBlockParam['content'], string | undefined
+>[number]
+
 function roughTokenCountEstimationForContent(
   content:
     | string
     | Array<Anthropic.ContentBlock>
-    // ToolReferenceBlockParam appears nested in tool_result content but is
-    // not part of the top-level ContentBlockParam union.
-    | Array<Anthropic.ContentBlockParam | Anthropic.ToolReferenceBlockParam>
+    // Nested tool results can include blocks absent from the top-level union.
+    | Array<Anthropic.ContentBlockParam | ToolResultContentBlock>
     | undefined,
 ): number {
   if (!content) {
@@ -610,7 +555,7 @@ function roughTokenCountEstimationForBlock(
     | Anthropic.ContentBlock
     | Anthropic.ContentBlockParam
     // Nested tool_result content block; falls through to the stringify path.
-    | Anthropic.ToolReferenceBlockParam,
+    | ToolResultContentBlock,
 ): number {
   if (typeof block === 'string') {
     return roughTokenCountEstimation(block)
@@ -655,62 +600,3 @@ function roughTokenCountEstimationForBlock(
   return roughTokenCountEstimation(jsonStringify(block))
 }
 
-async function countTokensWithBedrock({
-  model,
-  messages,
-  tools,
-  betas,
-  containsThinking,
-}: {
-  model: string
-  messages: Anthropic.Beta.Messages.BetaMessageParam[]
-  tools: Anthropic.Beta.Messages.BetaToolUnion[]
-  betas: string[]
-  containsThinking: boolean
-}): Promise<number | null> {
-  try {
-    const client = await createBedrockRuntimeClient()
-    // Bedrock CountTokens requires a model ID, not an inference profile / ARN
-    const modelId = isFoundationModel(model)
-      ? model
-      : await getInferenceProfileBackingModel(model)
-    if (!modelId) {
-      return null
-    }
-
-    const requestBody = {
-      anthropic_version: 'bedrock-2023-05-31',
-      // When we pass tools and no messages, we need to pass a dummy message
-      // to get an accurate tool token count.
-      messages:
-        messages.length > 0 ? messages : [{ role: 'user', content: 'foo' }],
-      max_tokens: containsThinking ? TOKEN_COUNT_MAX_TOKENS : 1,
-      ...(tools.length > 0 && { tools }),
-      ...(betas.length > 0 && { anthropic_beta: betas }),
-      ...(containsThinking && {
-        thinking: {
-          type: 'enabled',
-          budget_tokens: TOKEN_COUNT_THINKING_BUDGET,
-        },
-      }),
-    }
-
-    const { CountTokensCommand } = await importOptionalRuntimeModule<
-      typeof import('@aws-sdk/client-bedrock-runtime')
-    >('@aws-sdk/client-bedrock-runtime', 'AWS Bedrock')
-    const input: CountTokensCommandInput = {
-      modelId,
-      input: {
-        invokeModel: {
-          body: new TextEncoder().encode(jsonStringify(requestBody)),
-        },
-      },
-    }
-    const response = await client.send(new CountTokensCommand(input))
-    const tokenCount = response.inputTokens ?? null
-    return tokenCount
-  } catch (error) {
-    logError(error)
-    return null
-  }
-}

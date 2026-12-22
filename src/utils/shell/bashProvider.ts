@@ -1,4 +1,3 @@
-import { feature } from 'bun:bundle'
 import { access } from 'fs/promises'
 import { tmpdir as osTmpdir } from 'os'
 import { join as nativeJoin } from 'path'
@@ -16,11 +15,7 @@ import { logForDebugging } from '../debug.js'
 import { getPlatform } from '../platform.js'
 import { getSessionEnvironmentScript } from '../sessionEnvironment.js'
 import { getSessionEnvVars } from '../sessionEnvVars.js'
-import {
-  ensureSocketInitialized,
-  getClaudeTmuxEnv,
-  hasTmuxToolBeenUsed,
-} from '../tmuxSocket.js'
+import { getClaudeTmuxEnv } from '../tmuxSocket.js'
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import type { ShellProvider } from './shellProvider.js'
 
@@ -29,7 +24,7 @@ import type { ShellProvider } from './shellProvider.js'
  * Extended globs (bash extglob, zsh EXTENDED_GLOB) can be exploited via
  * malicious filenames that expand after our security validation.
  *
- * When CLAUDE_CODE_SHELL_PREFIX is set, the actual executing shell may differ
+ * When OPENCLAUDE_SHELL_PREFIX is set, the actual executing shell may differ
  * from shellPath (e.g., shellPath is zsh but the wrapper runs bash). In this
  * case, we include commands for BOTH shells. We redirect both stdout and stderr
  * to /dev/null because zsh's command_not_found_handler writes to STDOUT.
@@ -37,9 +32,9 @@ import type { ShellProvider } from './shellProvider.js'
  * When no shell prefix is set, we use the appropriate command for the detected shell.
  */
 function getDisableExtglobCommand(shellPath: string): string | null {
-  // When CLAUDE_CODE_SHELL_PREFIX is set, the wrapper may use a different shell
+  // When OPENCLAUDE_SHELL_PREFIX is set, the wrapper may use a different shell
   // than shellPath, so we include both bash and zsh commands
-  if (process.env.CLAUDE_CODE_SHELL_PREFIX) {
+  if (process.env.OPENCLAUDE_SHELL_PREFIX) {
     // Redirect both stdout and stderr because zsh's command_not_found_handler
     // writes to stdout instead of stderr
     return '{ shopt -u extglob || setopt NO_EXTENDED_GLOB; } >/dev/null 2>&1 || true'
@@ -128,20 +123,6 @@ export async function createBashShellProvider(
       const addStdinRedirect = shouldAddStdinRedirect(normalizedCommand)
       let quotedCommand = quoteShellCommand(normalizedCommand, addStdinRedirect)
 
-      // Debug logging for heredoc/multiline commands to trace trailer handling
-      // Only log when commit attribution is enabled to avoid noise
-      if (
-        feature('COMMIT_ATTRIBUTION') &&
-        (command.includes('<<') || command.includes('\n'))
-      ) {
-        logForDebugging(
-          `Shell: Command before quoting (first 500 chars):\n${command.slice(0, 500)}`,
-        )
-        logForDebugging(
-          `Shell: Quoted command (first 500 chars):\n${quotedCommand.slice(0, 500)}`,
-        )
-      }
-
       // Special handling for pipes: move stdin redirect after first command
       // This ensures the redirect applies to the first command, not to eval itself.
       // Without this, `eval 'rg foo | wc -l' \< /dev/null` becomes
@@ -186,10 +167,10 @@ export async function createBashShellProvider(
       commandParts.push(`pwd -P >| ${quote([shellCwdFilePath])}`)
       let commandString = commandParts.join(' && ')
 
-      // Apply CLAUDE_CODE_SHELL_PREFIX if set
-      if (process.env.CLAUDE_CODE_SHELL_PREFIX) {
+      // Apply OPENCLAUDE_SHELL_PREFIX if set
+      if (process.env.OPENCLAUDE_SHELL_PREFIX) {
         commandString = formatShellPrefixCommand(
-          process.env.CLAUDE_CODE_SHELL_PREFIX,
+          process.env.OPENCLAUDE_SHELL_PREFIX,
           commandString,
         )
       }
@@ -218,12 +199,6 @@ export async function createBashShellProvider(
       //
       // See tmuxSocket.ts for the full isolation architecture documentation.
       const commandUsesTmux = command.includes('tmux')
-      if (
-        process.env.USER_TYPE === 'ant' &&
-        (hasTmuxToolBeenUsed() || commandUsesTmux)
-      ) {
-        await ensureSocketInitialized()
-      }
       const claudeTmuxEnv = getClaudeTmuxEnv()
       const env: Record<string, string> = {}
       // CRITICAL: Override TMUX to isolate ALL tmux commands to Claude's socket.
@@ -238,8 +213,7 @@ export async function createBashShellProvider(
           posixTmpDir = windowsPathToPosixPath(posixTmpDir)
         }
         env.TMPDIR = posixTmpDir
-        env.CLAUDE_CODE_TMPDIR = posixTmpDir
-        env.CLAUDE_TMPDIR = posixTmpDir
+        env.OPENCLAUDE_TMPDIR = posixTmpDir
         // Zsh uses TMPPREFIX (default /tmp/zsh) for heredoc temp files,
         // not TMPDIR. Set it to a path inside the sandbox tmp dir so
         // heredocs work in sandboxed zsh commands.

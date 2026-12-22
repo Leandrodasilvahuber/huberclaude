@@ -1,16 +1,20 @@
 import { feature } from 'bun:bundle'
-import { basename } from 'path'
 import { useCallback, useEffect, useRef } from 'react'
 import { getSessionId } from '../../bootstrap/state.js'
 import type { Command } from '../../commands.js'
 import type { Tool } from '../../Tool.js'
 import {
+  areMcpConfigsEqual,
   clearServerCache,
   fetchCommandsForClient,
   fetchResourcesForClient,
   fetchToolsForClient,
+  getDiscoveryCacheKey,
   getMcpToolsCommandsAndResources,
+  isMcpClientInstalled,
+  isMcpClientRetired,
   reconnectMcpServerImpl,
+  releaseAdoptedMcpClient,
 } from './client.js'
 import type {
   ConnectedMCPServer,
@@ -25,11 +29,6 @@ const fetchMcpSkillsForClient = feature('MCP_SKILLS')
       require('../../skills/mcpSkills.js') as typeof import('../../skills/mcpSkills.js')
     ).fetchMcpSkillsForClient
   : null
-const clearSkillIndexCache = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? (
-      require('../skillSearch/localSearch.js') as typeof import('../skillSearch/localSearch.js')
-    ).clearSkillIndexCache
-  : null
 
 import {
   PromptListChangedNotificationSchema,
@@ -43,9 +42,7 @@ import {
   logEvent,
 } from 'src/services/analytics/index.js'
 import {
-  dedupClaudeAiMcpServers,
   doesEnterpriseMcpConfigExist,
-  filterMcpServersByPolicy,
   getClaudeCodeMcpConfigs,
   isMcpServerDisabled,
   setMcpServerEnabled,
@@ -53,7 +50,6 @@ import {
 import type { AppState } from 'src/state/AppState.js'
 import type { PluginError } from 'src/types/plugin.js'
 import { logForDebugging } from 'src/utils/debug.js'
-import { getAllowedChannels } from '../../bootstrap/state.js'
 import { useNotifications } from '../../context/notifications.js'
 import {
   useAppState,
@@ -63,24 +59,8 @@ import {
 import { errorMessage } from '../../utils/errors.js'
 /* eslint-enable @typescript-eslint/no-require-imports */
 import { logMCPDebug, logMCPError } from '../../utils/log.js'
-import { enqueue } from '../../utils/messageQueueManager.js'
-import {
-  CHANNEL_PERMISSION_METHOD,
-  ChannelMessageNotificationSchema,
-  ChannelPermissionNotificationSchema,
-  findChannelEntry,
-  gateChannelServer,
-  wrapChannelMessage,
-} from './channelNotification.js'
-import {
-  type ChannelPermissionCallbacks,
-  createChannelPermissionCallbacks,
-  isChannelPermissionRelayEnabled,
-} from './channelPermissions.js'
-import {
-  clearClaudeAIMcpConfigsCache,
-  fetchClaudeAIMcpConfigsIfEligible,
-} from './claudeai.js'
+import { type ChannelPermissionCallbacks } from './channelPermissions.js'
+import { clearMcpAuthCache } from './client.js'
 import { registerElicitationHandler } from './elicitationHandler.js'
 import { getMcpPrefix } from './mcpStringUtils.js'
 import { commandBelongsToServer, excludeStalePluginClients } from './utils.js'
@@ -94,11 +74,54 @@ type PendingUpdate = MCPServerConnection & {
   tools?: Tool[]
   commands?: Command[]
   resources?: ServerResource[]
+  /**
+   * The transport that produced a list refresh, for commit-time
+   * validation in flushPendingUpdates: a refresh applies only when its
+   * transport is still the one the hook owns for that server. Only the
+   * list-changed handlers set it; connection updates replace the record
+   * outright and carry no origin. Stripped before the record is stored.
+   */
+  originClient?: ConnectedMCPServer
 }
 type ConnectedListUpdate = ConnectedMCPServer & {
   tools?: Tool[]
   commands?: Command[]
   resources?: ServerResource[]
+  /**
+   * The transport that produced a list refresh, for commit-time
+   * validation in flushPendingUpdates: a refresh applies only when its
+   * transport is still the one the hook owns for that server. Only the
+   * list-changed handlers set it; connection updates replace the record
+   * outright and carry no origin. Stripped before the record is stored.
+   */
+  originClient?: ConnectedMCPServer
+}
+
+/**
+ * Whether a queued list refresh from `originClient` may still apply to
+ * the record the hook currently owns for that server: the record must
+ * still hold the same transport — a reconnect may have installed a
+ * replacement since the notification arrived — with the same config.
+ * A missing record means the server was removed, so the refresh must
+ * not resurrect it. No cache entry is consulted, so a matching current
+ * in-process client applies (CodeRabbit #2493 review 5961865068).
+ * The disabled check lives in flushPendingUpdates, next to the disk
+ * read it already does.
+ */
+export function isCurrentMcpListUpdateOrigin(
+  originClient: ConnectedMCPServer,
+  current: MCPServerConnection | undefined,
+): boolean {
+  if (current === undefined) return false
+  // The record is a union: only a connected record carries a transport.
+  // A pending/failed record built by spreading a connected client still
+  // carries its `.client` and config, so the transport comparison alone
+  // cannot tell it apart — a stale refresh would resurrect the closed
+  // transport as connected (CodeRabbit #2493 review 5964014825).
+  if (current.type !== 'connected') return false
+  const currentTransport = 'client' in current ? current.client : undefined
+  if (currentTransport !== originClient.client) return false
+  return areMcpConfigsEqual(current.config, originClient.config)
 }
 
 /**
@@ -110,6 +133,18 @@ export function registerMcpListChangedHandlers(
   client: ConnectedMCPServer,
   updateServer: (update: ConnectedListUpdate) => void,
 ): void {
+  /**
+   * Whether a queued notification update from this transport may still
+   * apply: the transport must be the current generation — a reconnect
+   * may have installed a replacement since the notification arrived —
+   * and the server must still be enabled. Updates apply by server name,
+   * so a retired transport's list-change would otherwise restore tools
+   * for a disabled server (CodeRabbit #2493 review 5957362782).
+   */
+  const mayApplyListUpdate = async (): Promise<boolean> =>
+    !isMcpServerDisabled(client.name) &&
+    !(await isMcpClientRetired(client.name, client.config, client))
+
   if (client.capabilities?.tools?.listChanged) {
     client.client.setNotificationHandler(
       ToolListChangedNotificationSchema,
@@ -120,8 +155,10 @@ export function registerMcpListChangedHandlers(
         )
         try {
           // Grab cached promise before invalidating to log previous count
-          const previousToolsPromise = fetchToolsForClient.cache.get(client.name)
-          fetchToolsForClient.cache.delete(client.name)
+          const previousToolsPromise = fetchToolsForClient.cache.get(
+            getDiscoveryCacheKey(client),
+          )
+          fetchToolsForClient.cache.delete(getDiscoveryCacheKey(client))
           const newTools = await fetchToolsForClient(client)
           const newCount = newTools.length
           if (previousToolsPromise) {
@@ -146,7 +183,8 @@ export function registerMcpListChangedHandlers(
               newCount,
             })
           }
-          updateServer({ ...client, tools: newTools })
+          if (!(await mayApplyListUpdate())) return
+          updateServer({ ...client, tools: newTools, originClient: client })
         } catch (error) {
           logMCPError(
             client.name,
@@ -171,20 +209,19 @@ export function registerMcpListChangedHandlers(
         try {
           // Skills come from resources, not prompts — don't invalidate their
           // cache here. fetchMcpSkillsForClient returns the cached result.
-          fetchCommandsForClient.cache.delete(client.name)
+          fetchCommandsForClient.cache.delete(getDiscoveryCacheKey(client))
           const [mcpPrompts, mcpSkills] = await Promise.all([
             fetchCommandsForClient(client),
             feature('MCP_SKILLS')
               ? fetchMcpSkillsForClient!(client)
               : Promise.resolve([]),
           ])
+          if (!(await mayApplyListUpdate())) return
           updateServer({
             ...client,
             commands: [...mcpPrompts, ...mcpSkills],
+            originClient: client,
           })
-          // MCP skills changed — invalidate skill-search index so next
-          // discovery rebuilds with the new set.
-          clearSkillIndexCache?.()
         } catch (error) {
           logMCPError(
             client.name,
@@ -207,30 +244,30 @@ export function registerMcpListChangedHandlers(
           type: 'resources' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         })
         try {
-          fetchResourcesForClient.cache.delete(client.name)
+          fetchResourcesForClient.cache.delete(getDiscoveryCacheKey(client))
           if (feature('MCP_SKILLS')) {
             // Skills are discovered from resources, so refresh them too.
             // Invalidate prompts cache as well: we write commands here, and a
             // concurrent prompts/list_changed could otherwise have us stomp
             // its fresh result with our cached stale one.
-            fetchMcpSkillsForClient!.cache.delete(client.name)
-            fetchCommandsForClient.cache.delete(client.name)
+            fetchMcpSkillsForClient!.cache.delete(getDiscoveryCacheKey(client))
+            fetchCommandsForClient.cache.delete(getDiscoveryCacheKey(client))
             const [newResources, mcpPrompts, mcpSkills] = await Promise.all([
               fetchResourcesForClient(client),
               fetchCommandsForClient(client),
               fetchMcpSkillsForClient!(client),
             ])
+            if (!(await mayApplyListUpdate())) return
             updateServer({
               ...client,
               resources: newResources,
               commands: [...mcpPrompts, ...mcpSkills],
+              originClient: client,
             })
-            // MCP skills changed — invalidate skill-search index so next
-            // discovery rebuilds with the new set.
-            clearSkillIndexCache?.()
           } else {
             const newResources = await fetchResourcesForClient(client)
-            updateServer({ ...client, resources: newResources })
+            if (!(await mayApplyListUpdate())) return
+            updateServer({ ...client, resources: newResources, originClient: client })
           }
         } catch (error) {
           logMCPError(
@@ -310,6 +347,14 @@ export function useManageMCPConnections(
   // Track active reconnection attempts to allow cancellation
   const reconnectTimersRef = useRef<Map<string, NodeJS.Timeout>>(new Map())
 
+  // The connected client object per server, as the connect returned it —
+  // the AppState record is a copy, so it cannot identify the object the
+  // adoption maps and the connect cache are keyed by. When a reconnect
+  // replaces the record, the previous object is the one to release.
+  const mcpClientByNameRef = useRef<Map<string, MCPServerConnection>>(
+    new Map(),
+  )
+
   // Dedup the --channels blocked warning per skip kind so that a user who
   // sees "run /login" (auth skip), logs in, then hits the policy gate
   // gets a second toast.
@@ -322,35 +367,9 @@ export function useManageMCPConnections(
   const channelPermCallbacksRef = useRef<ChannelPermissionCallbacks | null>(
     null,
   )
-  if (
-    (feature('KAIROS') || feature('KAIROS_CHANNELS')) &&
-    channelPermCallbacksRef.current === null
-  ) {
-    channelPermCallbacksRef.current = createChannelPermissionCallbacks()
-  }
   // Store callbacks in AppState so interactiveHandler.ts can reach them via
   // ctx.toolUseContext.getAppState(). One-time set — the ref is stable.
   useEffect(() => {
-    if (feature('KAIROS') || feature('KAIROS_CHANNELS')) {
-      const callbacks = channelPermCallbacksRef.current
-      if (!callbacks) return
-      // GrowthBook runtime gate — separate from channels so channels can
-      // ship without this. Checked at mount; mid-session flips need restart.
-      // If off, callbacks never go into AppState → interactiveHandler sees
-      // undefined → never sends → intercept has nothing pending → "yes tbxkq"
-      // flows to Claude as normal chat. One gate, full disable.
-      if (!isChannelPermissionRelayEnabled()) return
-      setAppState(prev => {
-        if (prev.channelPermissionCallbacks === callbacks) return prev
-        return { ...prev, channelPermissionCallbacks: callbacks }
-      })
-      return () => {
-        setAppState(prev => {
-          if (prev.channelPermissionCallbacks === undefined) return prev
-          return { ...prev, channelPermissionCallbacks: undefined }
-        })
-      }
-    }
   }, [setAppState])
   const { addNotification } = useNotifications()
 
@@ -373,11 +392,27 @@ export function useManageMCPConnections(
 
       for (const update of updates) {
         const {
+          originClient,
           tools: rawTools,
           commands: rawCmds,
           resources: rawRes,
           ...client
         } = update
+        // A queued list refresh is only as fresh as the transport that
+        // produced it: the mayApplyListUpdate check ran before the
+        // refresh, and a reconnect may have installed a replacement —
+        // or the server may have been disabled — during the batch
+        // window. Re-validate at commit, against the record the hook
+        // currently owns: a refresh from a retired transport must not
+        // overwrite the replacement's tools by server name. The check
+        // needs no cache entry, so a matching current in-process client
+        // still applies (CodeRabbit #2493 review 5961865068).
+        if (originClient !== undefined) {
+          if (isMcpServerDisabled(client.name)) continue
+          const current = mcp.clients.find(c => c.name === client.name)
+          if (!isCurrentMcpListUpdateOrigin(originClient, current))
+            continue
+        }
         const tools =
           client.type === 'disabled' || client.type === 'failed'
             ? (rawTools ?? [])
@@ -473,16 +508,77 @@ export function useManageMCPConnections(
       // Handle side effects based on client state
       switch (client.type) {
         case 'connected': {
+          // A reconnect replaced the record this hook owns for the
+          // server: release the previous transport once no SDK session
+          // still has it installed, or it stays open with no owner —
+          // the reconnect detached it instead of closing it because a
+          // completed tool call had adopted it, and nothing else ever
+          // releases it (CodeRabbit #2493 review 5961865068).
+          const previousClient = mcpClientByNameRef.current.get(client.name)
+          mcpClientByNameRef.current.set(client.name, client)
+          if (
+            previousClient !== undefined &&
+            previousClient !== client &&
+            !isMcpClientInstalled(previousClient)
+          ) {
+            void releaseAdoptedMcpClient(
+              previousClient.name,
+              previousClient.config,
+              previousClient,
+            ).catch(() => {
+              logForDebugging(
+                `Failed to release replaced MCP client: ${previousClient.name}`,
+              )
+            })
+          }
+
           // Overwrite the default elicitation handler registered in connectToServer
           // with the real one (queues elicitation in AppState for UI). Registering
           // here (once per connect) instead of in a [mcpClients] effect avoids
           // re-running for every already-connected server on each state change.
           registerElicitationHandler(client.client, client.name, setAppState)
 
-          client.client.onclose = () => {
+          // The close handler for this generation, extracted so the
+          // onclose assignment below can gate it on the generation
+          // still being current without re-indenting the body.
+          const handleClientClose = () => {
+            // The close callback belongs to the transport generation
+            // that installed it: verify against the record the hook
+            // currently owns before clearing or reconnecting. The
+            // retired probe above yields, so a replacement may have
+            // taken over between the probe and this callback — a stale
+            // callback must not close the replacement or start another
+            // reconnect for a transport the hook already replaced
+            // (CodeRabbit #2493 review 5961865068).
+            const currentOwner = store
+              .getState()
+              .mcp.clients.find(c => c.name === client.name)
+            // The record is a union: only a connected record carries a
+            // transport. A missing record, or one holding a different
+            // transport, means this close is stale — unless the hook's
+            // own ref still names this client: the connected update is
+            // batched and flushes up to MCP_BATCH_FLUSH_MS later, so a
+            // close in that window reads a `pending` record with no
+            // transport from the store while the ref (set synchronously
+            // when the handler was registered) already names this
+            // generation. Without the ref check the close returns before
+            // reconnectWithBackoff, and the flush then publishes the
+            // closed transport as `connected` (CodeRabbit #2493 review
+            // 5964014825). The ref is invalidated on replacement,
+            // removal and disable, so a retired transport cannot restart
+            // recovery through it.
+            const refClient = mcpClientByNameRef.current.get(client.name)
+            const currentTransport =
+              currentOwner !== undefined && 'client' in currentOwner
+                ? currentOwner.client
+                : undefined
+            if (refClient !== client && currentTransport !== client.client) return
+
             const configType = client.config.type ?? 'stdio'
 
-            clearServerCache(client.name, client.config).catch(() => {
+            clearServerCache(client.name, client.config, undefined, {
+              expectedClient: client,
+            }).catch(() => {
               logForDebugging(
                 `Failed to invalidate the server cache: ${client.name}`,
               )
@@ -616,147 +712,30 @@ export function useManageMCPConnections(
             }
           }
 
-          // Channel push: notifications/claude/channel → enqueue().
-          // Gate decides whether to register the handler; connection stays
-          // up either way (allowedMcpServers controls that).
-          if (feature('KAIROS') || feature('KAIROS_CHANNELS')) {
-            const gate = gateChannelServer(
-              client.name,
-              client.capabilities,
-              client.config.pluginSource,
-            )
-            const entry = findChannelEntry(client.name, getAllowedChannels(), client.config.pluginSource)
-            // Plugin identifier for telemetry — log name@marketplace for any
-            // plugin-kind entry (same tier as tengu_plugin_installed, which
-            // logs arbitrary plugin_id+marketplace_name ungated). server-kind
-            // names are MCP-server-name tier; those are opt-in-only elsewhere
-            // (see isAnalyticsToolDetailsLoggingEnabled in metadata.ts) and
-            // stay unlogged here. is_dev/entry_kind segment the rest.
-            const pluginId =
-              entry?.kind === 'plugin'
-                ? (`${entry.name}@${entry.marketplace}` as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
-                : undefined
-            // Skip capability-miss — every non-channel MCP server trips it.
-            if (gate.action === 'register' || gate.kind !== 'capability') {
-              logEvent('tengu_mcp_channel_gate', {
-                registered: gate.action === 'register',
-                skip_kind:
-                  gate.action === 'skip'
-                    ? (gate.kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
-                    : undefined,
-                entry_kind:
-                  entry?.kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                is_dev: entry?.dev ?? false,
-                plugin: pluginId,
-              })
-            }
-            switch (gate.action) {
-              case 'register':
-                logMCPDebug(client.name, 'Channel notifications registered')
-                client.client.setNotificationHandler(
-                  ChannelMessageNotificationSchema(),
-                  async notification => {
-                    const { content, meta } = notification.params
-                    logMCPDebug(
-                      client.name,
-                      `notifications/claude/channel: ${content.slice(0, 80)}`,
-                    )
-                    logEvent('tengu_mcp_channel_message', {
-                      content_length: content.length,
-                      meta_key_count: Object.keys(meta ?? {}).length,
-                      entry_kind:
-                        entry?.kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                      is_dev: entry?.dev ?? false,
-                      plugin: pluginId,
-                    })
-                    enqueue({
-                      mode: 'prompt',
-                      value: wrapChannelMessage(client.name, content, meta),
-                      priority: 'next',
-                      isMeta: true,
-                      origin: { kind: 'channel', server: client.name },
-                      skipSlashCommands: true,
-                    })
-                  },
-                )
-                // Permission-reply handler — separate event, separate
-                // capability. Only registers if the server declares
-                // claude/channel/permission truthy (same opt-in check as
-                // filterPermissionRelayClients in channelPermissions.ts).
-                // Server parses the user's reply and emits {request_id,
-                // behavior}; no regex on our side, text in the general
-                // channel can't accidentally match.
-                if (
-                  client.capabilities?.experimental?.[
-                    'claude/channel/permission'
-                  ]
-                ) {
-                  client.client.setNotificationHandler(
-                    ChannelPermissionNotificationSchema(),
-                    async notification => {
-                      const { request_id, behavior } = notification.params
-                      const resolved =
-                        channelPermCallbacksRef.current?.resolve(
-                          request_id,
-                          behavior,
-                          client.name,
-                        ) ?? false
-                      logMCPDebug(
-                        client.name,
-                        `notifications/claude/channel/permission: ${request_id} → ${behavior} (${resolved ? 'matched pending' : 'no pending entry — stale or unknown ID'})`,
-                      )
-                    },
-                  )
-                }
-                break
-              case 'skip':
-                // Idempotent teardown so a register→skip re-gate (e.g.
-                // effect re-runs after /logout) actually removes the live
-                // handler. Without this, mid-session demotion is one-way:
-                // the gate says skip but the earlier handler keeps enqueuing.
-                // Map.delete — safe when never registered.
-                client.client.removeNotificationHandler(
-                  'notifications/claude/channel',
-                )
-                client.client.removeNotificationHandler(
-                  CHANNEL_PERMISSION_METHOD,
-                )
-                logMCPDebug(
+          // This handler belongs to the transport generation that
+          // installed it: a close on a retired transport must not clear
+          // — or reconnect — the replacement that already took over. A
+          // close on the current generation still recovers an enabled
+          // server, in handleClientClose above (CodeRabbit #2493 review
+          // 5957362782).
+          client.client.onclose = () => {
+            void (async () => {
+              let retired = false
+              try {
+                retired = await isMcpClientRetired(
                   client.name,
-                  `Channel notifications skipped: ${gate.reason}`,
+                  client.config,
+                  client,
                 )
-                // Surface a once-per-kind toast when a channel server is
-                // blocked. This is the only
-                // user-visible signal (logMCPDebug above requires --debug).
-                // Capability/session skips are expected noise and stay
-                // debug-only. marketplace/allowlist run after session — if
-                // we're here with those kinds, the user asked for it.
-                if (
-                  gate.kind !== 'capability' &&
-                  gate.kind !== 'session' &&
-                  !channelWarnedKindsRef.current.has(gate.kind) &&
-                  (gate.kind === 'marketplace' ||
-                    gate.kind === 'allowlist' ||
-                    entry !== undefined)
-                ) {
-                  channelWarnedKindsRef.current.add(gate.kind)
-                  // disabled gets custom toast copy (shorter, actionable);
-                  // marketplace/allowlist reuse the gate's reason verbatim
-                  // since it already names the mismatch.
-                  const text =
-                    gate.kind === 'disabled'
-                      ? 'Channels are not currently available'
-                      : gate.reason
-                  addNotification({
-                    key: `channels-blocked-${gate.kind}`,
-                    priority: 'high',
-                    text,
-                    color: 'warning',
-                    timeoutMs: 12000,
-                  })
-                }
-                break
-            }
+              } catch {
+                // A probe failure falls through to the pre-change
+                // behavior instead of dropping the close.
+              }
+              if (retired) {
+                return
+              }
+              handleClientClose()
+            })()
           }
 
           // These handlers invalidate their list cache and run a complete
@@ -772,7 +751,7 @@ export function useManageMCPConnections(
           break
       }
     },
-    [updateServer],
+    [updateServer, store],
   )
 
   // Initialize all servers to pending state if they don't exist in appState.
@@ -820,6 +799,17 @@ export function useManageMCPConnections(
           }
           if (s.type === 'connected') {
             s.client.onclose = undefined
+            // The hook's ref keeps the removed generation forever unless
+            // it goes here: a plugin reload that never re-adds the server
+            // would retain the closed client and its handler state. Drop
+            // it only when it still names this generation — the transport
+            // comparison, not object identity, because the store record
+            // is a copy of the connected client (CodeRabbit #2493 review
+            // 5964014825).
+            const refClient = mcpClientByNameRef.current.get(s.name)
+            if (refClient !== undefined && 'client' in refClient && refClient.client === s.client) {
+              mcpClientByNameRef.current.delete(s.name)
+            }
             void clearServerCache(s.name, s.config).catch(() => {})
           }
         }
@@ -867,31 +857,17 @@ export function useManageMCPConnections(
   ])
 
   // Load MCP configs and connect to servers
-  // Two-phase loading: Claude Code configs first (fast), then claude.ai configs (may be slow)
   useEffect(() => {
     let cancelled = false
 
     async function loadAndConnectMcpConfigs() {
-      // Clear claude.ai MCP cache so we fetch fresh configs with current auth
-      // state. This is important when authVersion changes (e.g., after login/
-      // logout). Kick off the fetch now so it overlaps with loadAllPlugins()
-      // inside getClaudeCodeMcpConfigs; it's awaited only at the dedup step.
-      // Phase 2 below awaits the same promise — no second network call.
-      let claudeaiPromise: Promise<Record<string, ScopedMcpServerConfig>>
-      if (isStrictMcpConfig || doesEnterpriseMcpConfigExist()) {
-        claudeaiPromise = Promise.resolve({})
-      } else {
-        clearClaudeAIMcpConfigsCache()
-        claudeaiPromise = fetchClaudeAIMcpConfigsIfEligible()
-      }
+      // Freshly-authorized servers must reconnect after a login.
+      if (!isStrictMcpConfig && !doesEnterpriseMcpConfigExist()) clearMcpAuthCache()
 
-      // Phase 1: Load Claude Code configs. Plugin MCP servers that duplicate a
-      // --mcp-config entry or a claude.ai connector are suppressed here so they
-      // don't connect alongside the connector in Phase 2.
       const { servers: claudeCodeConfigs, errors: mcpErrors } =
         isStrictMcpConfig
           ? { servers: {}, errors: [] }
-          : await getClaudeCodeMcpConfigs(dynamicMcpConfig, claudeaiPromise)
+          : await getClaudeCodeMcpConfigs(dynamicMcpConfig)
       if (cancelled) return
 
       // Add MCP errors to plugin errors for UI visibility (deduplicated)
@@ -899,7 +875,7 @@ export function useManageMCPConnections(
 
       const configs = { ...claudeCodeConfigs, ...dynamicMcpConfig }
 
-      // Start connecting to Claude Code servers (don't wait - runs concurrently with Phase 2)
+      // Start connecting to HuberClaude servers (don't wait - runs concurrently with Phase 2)
       // Filter out disabled servers to avoid unnecessary connection attempts
       const enabledConfigs = Object.fromEntries(
         Object.entries(configs).filter(([name]) => !isMcpServerDisabled(name)),
@@ -914,110 +890,22 @@ export function useManageMCPConnections(
         )
       })
 
-      // Phase 2: Await claude.ai configs (started above; memoized — no second fetch)
-      let claudeaiConfigs: Record<string, ScopedMcpServerConfig> = {}
-      if (!isStrictMcpConfig) {
-        claudeaiConfigs = filterMcpServersByPolicy(
-          await claudeaiPromise,
-        ).allowed
-        if (cancelled) return
-
-        // Suppress claude.ai connectors that duplicate an enabled manual server.
-        // Keys never collide (`slack` vs `claude.ai Slack`) so the merge below
-        // won't catch this — need content-based dedup by URL signature.
-        if (Object.keys(claudeaiConfigs).length > 0) {
-          const { servers: dedupedClaudeAi } = dedupClaudeAiMcpServers(
-            claudeaiConfigs,
-            configs,
-          )
-          claudeaiConfigs = dedupedClaudeAi
-        }
-
-        if (Object.keys(claudeaiConfigs).length > 0) {
-          // Add claude.ai servers as pending immediately so they show up in UI
-          setAppState(prevState => {
-            const existingServerNames = new Set(
-              prevState.mcp.clients.map(c => c.name),
-            )
-            const newClients = Object.entries(claudeaiConfigs)
-              .filter(([name]) => !existingServerNames.has(name))
-              .map(([name, config]) => ({
-                name,
-                type: isMcpServerDisabled(name)
-                  ? ('disabled' as const)
-                  : ('pending' as const),
-                config,
-              }))
-            if (newClients.length === 0) return prevState
-            return {
-              ...prevState,
-              mcp: {
-                ...prevState.mcp,
-                clients: [...prevState.mcp.clients, ...newClients],
-              },
-            }
-          })
-
-          // Now start connecting (only enabled servers)
-          const enabledClaudeaiConfigs = Object.fromEntries(
-            Object.entries(claudeaiConfigs).filter(
-              ([name]) => !isMcpServerDisabled(name),
-            ),
-          )
-          getMcpToolsCommandsAndResources(
-            onConnectionAttempt,
-            enabledClaudeaiConfigs,
-          ).catch(error => {
-            logMCPError(
-              'useManageMcpConnections',
-              `Failed to get claude.ai MCP resources: ${errorMessage(error)}`,
-            )
-          })
-        }
-      }
-
-      // Log server counts after both phases complete
-      const allConfigs = { ...configs, ...claudeaiConfigs }
       const counts = {
         enterprise: 0,
         global: 0,
         project: 0,
         user: 0,
         plugin: 0,
-        claudeai: 0,
       }
-      // Ant-only: collect stdio command basenames to correlate with RSS/FPS
-      // metrics. Stdio servers like rust-analyzer can be heavy and we want to
-      // know which ones correlate with poor session performance.
-      const stdioCommands: string[] = []
-      for (const [name, serverConfig] of Object.entries(allConfigs)) {
+      for (const [name, serverConfig] of Object.entries(configs)) {
         if (serverConfig.scope === 'enterprise') counts.enterprise++
         else if (serverConfig.scope === 'user') counts.global++
         else if (serverConfig.scope === 'project') counts.project++
         else if (serverConfig.scope === 'local') counts.user++
         else if (serverConfig.scope === 'dynamic') counts.plugin++
-        else if (serverConfig.scope === 'claudeai') counts.claudeai++
-
-        if (
-          process.env.USER_TYPE === 'ant' &&
-          !isMcpServerDisabled(name) &&
-          (serverConfig.type === undefined || serverConfig.type === 'stdio') &&
-          'command' in serverConfig
-        ) {
-          stdioCommands.push(basename(serverConfig.command))
-        }
       }
       logEvent('tengu_mcp_servers', {
         ...counts,
-        ...(process.env.USER_TYPE === 'ant' && stdioCommands.length > 0
-          ? {
-              stdio_commands: stdioCommands
-                .sort()
-                .join(
-                  ',',
-                ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-            }
-          : {}),
       })
     }
 
@@ -1120,6 +1008,14 @@ export function useManageMCPConnections(
         // Disabling: disconnect and clean up if currently connected
         if (client.type === 'connected') {
           await clearServerCache(serverName, client.config)
+          // Drop the hook's ref entry for this generation, as the stale
+          // cleanup does: a close on the disabled transport must not
+          // restart recovery through it, and a later re-add must not
+          // inherit it (CodeRabbit #2493 review 5964014825).
+          const refClient = mcpClientByNameRef.current.get(serverName)
+          if (refClient !== undefined && 'client' in refClient && refClient.client === client.client) {
+            mcpClientByNameRef.current.delete(serverName)
+          }
         }
 
         // Update to disabled state (tools/commands/resources auto-cleared)

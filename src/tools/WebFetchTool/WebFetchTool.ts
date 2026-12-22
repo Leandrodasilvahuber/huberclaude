@@ -41,9 +41,19 @@ async function scrapeWithFirecrawl(
   return { markdown, bytes: Buffer.byteLength(markdown) }
 }
 
+type PageScraper = (
+  url: string,
+  signal?: AbortSignal,
+) => Promise<{ markdown: string; bytes: number }>
+
+/** The scraping backend that replaces raw HTTP, if any. */
+function getPageScraper(): PageScraper | null {
+  return isFirecrawlEnabled() ? scrapeWithFirecrawl : null
+}
+
 const inputSchema = lazySchema(() =>
   z.strictObject({
-    url: z.string().url().describe('The URL to fetch content from'),
+    url: z.url().describe('The URL to fetch content from'),
     prompt: z.string().describe('The prompt to run on the fetched content'),
   }),
 )
@@ -231,8 +241,9 @@ ${DESCRIPTION}`
   ) {
     const start = Date.now()
 
-    if (isFirecrawlEnabled()) {
-      const { markdown, bytes } = await scrapeWithFirecrawl(url, abortController.signal)
+    const scrapePage = getPageScraper()
+    if (scrapePage) {
+      const { markdown, bytes } = await scrapePage(url, abortController.signal)
       const result = await applyPromptToMarkdown(
         prompt,
         markdown,

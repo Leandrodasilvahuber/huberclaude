@@ -25,7 +25,7 @@ type SpanProps = {
  * Component that parses ANSI escape codes and renders them using Text components.
  *
  * Use this as an escape hatch when you have pre-formatted ANSI strings from
- * external tools (like cli-highlight) that need to be rendered in Ink.
+ * syntax highlighting that need to be rendered in Ink.
  *
  * Memoized to prevent re-renders when parent changes but children string is the same.
  */
@@ -219,15 +219,6 @@ function hasAnyTextProps(props: SpanProps): boolean {
   return props.color !== undefined || props.backgroundColor !== undefined || props.dim === true || props.bold === true || props.italic === true || props.underline === true || props.strikethrough === true || props.inverse === true;
 }
 
-// Text style props without weight (bold/dim) - these are handled separately
-type BaseTextStyleProps = {
-  color?: Color;
-  backgroundColor?: Color;
-  italic?: boolean;
-  underline?: boolean;
-  strikethrough?: boolean;
-  inverse?: boolean;
-};
 
 // Wrapper component that handles bold/dim mutual exclusivity for Text
 function StyledText(t0) {

@@ -3,7 +3,7 @@ import type { TextBlockParam } from '@anthropic-ai/sdk/resources/index.mjs';
 import figures from 'figures';
 import * as React from 'react';
 import { TEAMMATE_MESSAGE_TAG } from '../../constants/xml.js';
-import { Ansi, Box, Text, type TextProps } from '../../ink.js';
+import { Ansi, Box, Text } from '../../ink.js';
 import { toInkColor } from '../../utils/ink.js';
 import { jsonParse } from '../../utils/slowOperations.js';
 import { isShutdownApproved } from '../../utils/teammateMailbox.js';
@@ -140,13 +140,6 @@ export function UserTeammateMessage({
     })}
     </Box>;
 }
-type TeammateMessageContentProps = {
-  displayName: string;
-  inkColor: TextProps['color'];
-  content: string;
-  summary?: string;
-  isTranscriptMode?: boolean;
-};
 export function TeammateMessageContent(t0) {
   const $ = _c(14);
   const {

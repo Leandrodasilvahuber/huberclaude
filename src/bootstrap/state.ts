@@ -141,8 +141,6 @@ type State = {
   hasExitedPlanMode: boolean
   // Track if we need to show the plan mode exit attachment (one-time notification)
   needsPlanModeExitAttachment: boolean
-  // Track if we need to show the auto mode exit attachment (one-time notification)
-  needsAutoModeExitAttachment: boolean
   // Track if LSP plugin recommendation has been shown this session (only show once)
   lspRecommendationShownThisSession: boolean
   // SDK init event state - jsonSchema for structured output
@@ -176,7 +174,6 @@ type State = {
     timestamp: number
   }>
   // SDK-provided betas (e.g., context-1m-2025-08-07)
-  sdkBetas: string[] | undefined
   // Main thread agent type (from --agent flag or settings)
   mainThreadAgentType: string | undefined
   // Remote mode (--remote flag)
@@ -338,8 +335,6 @@ function getInitialState(): State {
     hasExitedPlanMode: false,
     // Track if we need to show the plan mode exit attachment
     needsPlanModeExitAttachment: false,
-    // Track if we need to show the auto mode exit attachment
-    needsAutoModeExitAttachment: false,
     // Track if LSP plugin recommendation has been shown this session
     lspRecommendationShownThisSession: false,
     // SDK init event state
@@ -354,16 +349,10 @@ function getInitialState(): State {
     // Track slow operations for dev bar display
     slowOperations: [],
     // SDK-provided betas
-    sdkBetas: undefined,
     // Main thread agent type
     mainThreadAgentType: undefined,
     // Remote mode
     isRemoteMode: false,
-    ...(process.env.USER_TYPE === 'ant'
-      ? {
-          replBridgeActive: false,
-        }
-      : {}),
     // Direct connect server URL
     directConnectServerUrl: undefined,
     // System prompt section cache state
@@ -407,14 +396,16 @@ const STATE: State = getInitialState()
  *
  * **Runtime Requirement:** Uses Node.js `async_hooks.AsyncLocalStorage`.
  * Not available in browsers or non-Node JavaScript environments.
- * SDK consumers must run in OpenClaude's supported Node.js runtime (>=22.0.0).
+ * SDK consumers must run in the supported Node.js runtime (>=22.19).
  */
 type SdkContext = {
   sessionId: SessionId
   sessionProjectDir: string | null
   cwd: string
   originalCwd: string
+  projectRoot?: string
   parentSessionId?: SessionId
+  registeredHooks?: Partial<Record<HookEvent, RegisteredHookMatcher[]>>
 }
 
 import { AsyncLocalStorage } from 'async_hooks'
@@ -476,7 +467,8 @@ export function bindSdkContextToAsyncGenerator<
   return bound as AsyncGenerator<TYield, TReturn, TNext>
 }
 
-function getSdkContext(): SdkContext | undefined {
+/** The SDK context the current code runs in, if any — undefined for the CLI's global context. */
+export function getSdkContext(): SdkContext | undefined {
   return sdkContextStorage.getStore()
 }
 
@@ -540,6 +532,16 @@ export function switchSession(
 ): void {
   const ctx = getSdkContext()
   const currentSessionId = ctx?.sessionId ?? STATE.sessionId
+  // Capture the outgoing identity before mutating: listeners carry state
+  // across the switch from this key (see PreviousSessionIdentity).
+  // A null project directory is meaningful (the session lives in the
+  // current project) and must not fall back to the global directory: an
+  // SDK context with sessionProjectDir: null is not the global session.
+  // Same rule as getSessionProjectDir().
+  const previousSession: PreviousSessionIdentity = {
+    sessionId: currentSessionId,
+    sessionProjectDir: ctx ? ctx.sessionProjectDir : STATE.sessionProjectDir,
+  }
   // Drop the outgoing session's plan-slug entry so the Map stays bounded
   // across repeated /resume. Only the current session's slug is ever read
   // (plans.ts getPlanSlug defaults to getSessionId()).
@@ -551,16 +553,32 @@ export function switchSession(
     STATE.sessionId = sessionId
     STATE.sessionProjectDir = projectDir
   }
-  sessionSwitched.emit(sessionId)
+  sessionSwitched.emit(sessionId, previousSession)
 }
 
-const sessionSwitched = createSignal<[id: SessionId]>()
+/**
+ * The session switchSession is switching away from: the id and project
+ * directory in force before the switch. Listeners that carry state
+ * across the switch need the outgoing identity, not just the incoming
+ * one — under overlapping SDK sessions the outgoing key is the only
+ * correct migration source; a global "last switched" identity would
+ * point at whichever session switched last.
+ */
+export type PreviousSessionIdentity = {
+  sessionId: SessionId
+  sessionProjectDir: string | null
+}
+
+const sessionSwitched = createSignal<
+  [id: SessionId, previous: PreviousSessionIdentity]
+>()
 
 /**
  * Register a callback that fires when switchSession changes the active
- * sessionId. bootstrap can't import listeners directly (DAG leaf), so
- * callers register themselves. concurrentSessions.ts uses this to keep the
- * PID file's sessionId in sync with --resume.
+ * sessionId. The second argument is the outgoing session identity (see
+ * PreviousSessionIdentity). bootstrap can't import listeners directly
+ * (DAG leaf), so callers register themselves. concurrentSessions.ts uses
+ * this to keep the PID file's sessionId in sync with --resume.
  */
 export const onSessionSwitch = sessionSwitched.subscribe
 
@@ -587,7 +605,8 @@ export function getOriginalCwd(): string {
  * Use for project identity (history, skills, sessions) not file operations.
  */
 export function getProjectRoot(): string {
-  return STATE.projectRoot
+  const ctx = getSdkContext()
+  return ctx?.projectRoot ?? STATE.projectRoot
 }
 
 export function setOriginalCwd(cwd: string): void {
@@ -604,6 +623,11 @@ export function setOriginalCwd(cwd: string): void {
  * call this — skills/history should stay anchored to where the session started.
  */
 export function setProjectRoot(cwd: string): void {
+  const ctx = getSdkContext()
+  if (ctx) {
+    ctx.projectRoot = cwd.normalize('NFC')
+    return
+  }
   STATE.projectRoot = cwd.normalize('NFC')
 }
 
@@ -959,14 +983,6 @@ export function setMainLoopModelOverride(
 
 export function setInitialMainLoopModel(model: ModelSetting): void {
   STATE.initialMainLoopModel = model
-}
-
-export function getSdkBetas(): string[] | undefined {
-  return STATE.sdkBetas
-}
-
-export function setSdkBetas(betas: string[] | undefined): void {
-  STATE.sdkBetas = betas
 }
 
 export function resetCostState(): void {
@@ -1381,42 +1397,6 @@ export function handlePlanModeTransition(
   }
 }
 
-export function needsAutoModeExitAttachment(): boolean {
-  return STATE.needsAutoModeExitAttachment
-}
-
-export function setNeedsAutoModeExitAttachment(value: boolean): void {
-  STATE.needsAutoModeExitAttachment = value
-}
-
-export function handleAutoModeTransition(
-  fromMode: string,
-  toMode: string,
-): void {
-  // Auto↔plan transitions are handled by prepareContextForPlanMode (auto may
-  // stay active through plan if opted in) and ExitPlanMode (restores mode).
-  // Skip both directions so this function only handles direct auto transitions.
-  if (
-    (fromMode === 'auto' && toMode === 'plan') ||
-    (fromMode === 'plan' && toMode === 'auto')
-  ) {
-    return
-  }
-  const fromIsAuto = fromMode === 'auto'
-  const toIsAuto = toMode === 'auto'
-
-  // If switching TO auto mode, clear any pending exit attachment
-  // This prevents sending both auto_mode and auto_mode_exit when user toggles quickly
-  if (toIsAuto && !fromIsAuto) {
-    STATE.needsAutoModeExitAttachment = false
-  }
-
-  // If switching out of auto mode, trigger the auto_mode_exit attachment
-  if (fromIsAuto && !toIsAuto) {
-    STATE.needsAutoModeExitAttachment = true
-  }
-}
-
 // LSP plugin recommendation session tracking
 export function hasShownLspRecommendationThisSession(): boolean {
   return STATE.lspRecommendationShownThisSession
@@ -1455,7 +1435,14 @@ export function registerHookCallbacks(
 export function getRegisteredHooks(): Partial<
   Record<HookEvent, RegisteredHookMatcher[]>
 > | null {
-  return STATE.registeredHooks
+  const queryHooks = getSdkContext()?.registeredHooks
+  if (!queryHooks || Object.keys(queryHooks).length === 0) return STATE.registeredHooks
+  const hooks = { ...STATE.registeredHooks }
+  for (const [event, matchers] of Object.entries(queryHooks)) {
+    const key = event as HookEvent
+    hooks[key] = [...(hooks[key] ?? []), ...matchers]
+  }
+  return hooks
 }
 
 export function clearRegisteredHooks(): void {

@@ -1,15 +1,14 @@
-import { isRemoteManagedSettingsEligible } from '../services/remoteManagedSettings/syncCache.js'
 import { clearCACertsCache } from './caCerts.js'
 import { getGlobalConfig } from './config.js'
-import { reapplyRememberedEnvFileValues } from './envFile.js'
+import { canonicalizeEnvKeys } from './envRebrand.js'
 import { isEnvTruthy } from './envUtils.js'
 import {
+  isCodeModeEnvKey,
   isProviderManagedEnvVar,
   SAFE_ENV_VARS,
 } from './managedEnvConstants.js'
 import { clearMTLSCache } from './mtls.js'
 import { clearProxyCache, configureGlobalAgents } from './proxy.js'
-import { reapplyRememberedProviderFlag } from './providerFlag.js'
 import { applyOpenRouterConfigToEnv } from './openclaudeConfig.js'
 import { isSettingSourceEnabled } from './settings/constants.js'
 import {
@@ -18,29 +17,8 @@ import {
 } from './settings/settings.js'
 
 /**
- * `claude ssh` remote: ANTHROPIC_UNIX_SOCKET routes auth through a -R forwarded
- * socket to a local proxy, and the launcher sets a handful of placeholder auth
- * env vars that the remote's ~/.claude settings.env MUST NOT clobber (see
- * isAnthropicAuthEnabled). Strip them from any settings-sourced env object.
- */
-function withoutSSHTunnelVars(
-  env: Record<string, string> | undefined,
-): Record<string, string> {
-  if (!env || !process.env.ANTHROPIC_UNIX_SOCKET) return env || {}
-  const {
-    ANTHROPIC_UNIX_SOCKET: _1,
-    ANTHROPIC_BASE_URL: _2,
-    ANTHROPIC_API_KEY: _3,
-    ANTHROPIC_AUTH_TOKEN: _4,
-    CLAUDE_CODE_OAUTH_TOKEN: _5,
-    ...rest
-  } = env
-  return rest
-}
-
-/**
  * When the host owns inference routing (sets
- * CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST in spawn env), strip
+ * OPENCLAUDE_PROVIDER_MANAGED_BY_HOST in spawn env), strip
  * provider-selection / model-default vars from settings-sourced env so a
  * user's ~/.claude/settings.json can't redirect requests away from the
  * host-configured provider.
@@ -49,7 +27,7 @@ function withoutHostManagedProviderVars(
   env: Record<string, string> | undefined,
 ): Record<string, string> {
   if (!env) return {}
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)) {
+  if (!isEnvTruthy(process.env.OPENCLAUDE_PROVIDER_MANAGED_BY_HOST)) {
     return env
   }
   const out: Record<string, string> = {}
@@ -72,9 +50,9 @@ function withoutHostManagedProviderVars(
 let ccdSpawnEnvKeys: Set<string> | null | undefined
 
 function withoutCcdSpawnEnvKeys(
-  env: Record<string, string> | undefined,
+  env: Record<string, string>,
 ): Record<string, string> {
-  if (!env || !ccdSpawnEnvKeys) return env || {}
+  if (!ccdSpawnEnvKeys) return env
   const out: Record<string, string> = {}
   for (const [key, value] of Object.entries(env)) {
     if (!ccdSpawnEnvKeys.has(key)) out[key] = value
@@ -88,9 +66,48 @@ function withoutCcdSpawnEnvKeys(
 function filterSettingsEnv(
   env: Record<string, string> | undefined,
 ): Record<string, string> {
+  const canonical = canonicalizeEnvKeys(env)
   return withoutCcdSpawnEnvKeys(
-    withoutHostManagedProviderVars(withoutSSHTunnelVars(env)),
+    withoutHostManagedProviderVars(canonical),
   )
+}
+
+/**
+ * Keep project/local settings from injecting the Code Mode key into the
+ * process environment while preserving the user, flag, and policy cascade.
+ * Interactive activation separately uses the original process snapshot and
+ * trusted user settings.
+ */
+function withoutProjectScopedCodeModeEnv(
+  env: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!env) return {}
+  const canonical = canonicalizeEnvKeys(env)
+  if (!Object.keys(canonical).some(isCodeModeEnvKey)) return canonical
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(canonical)) {
+    if (!isCodeModeEnvKey(key)) out[key] = value
+  }
+  // Settings env keys preserve casing and Windows treats variable names
+  // case-insensitively, so reconstruction keeps the exact key casing the
+  // winning trusted source used.
+  let nonProjectKey: string | undefined
+  let nonProjectValue: string | undefined
+  for (const source of TRUSTED_SETTING_SOURCES) {
+    if (!isSettingSourceEnabled(source)) continue
+    for (const [key, value] of Object.entries(
+      canonicalizeEnvKeys(getSettingsForSource(source)?.env),
+    )) {
+      if (isCodeModeEnvKey(key)) {
+        nonProjectKey = key
+        nonProjectValue = value
+      }
+    }
+  }
+  if (nonProjectKey !== undefined && nonProjectValue !== undefined) {
+    out[nonProjectKey] = nonProjectValue
+  }
+  return out
 }
 
 /**
@@ -103,7 +120,7 @@ function filterSettingsEnv(
  *
  * Project-scoped sources (projectSettings, localSettings) are excluded because they live
  * inside the project directory and could be committed by a malicious actor to redirect
- * traffic (e.g., ANTHROPIC_BASE_URL) to an attacker-controlled server.
+ * traffic (e.g., OPENAI_BASE_URL) to an attacker-controlled server.
  */
 const TRUSTED_SETTING_SOURCES = [
   'userSettings',
@@ -114,10 +131,10 @@ const TRUSTED_SETTING_SOURCES = [
 /**
  * Apply environment variables from trusted sources to process.env.
  * Called before the trust dialog so that user/enterprise env vars like
- * ANTHROPIC_BASE_URL take effect during first-run/onboarding.
+ * OPENAI_BASE_URL take effect during first-run/onboarding.
  *
  * For trusted sources (user settings, managed settings, CLI flags), ALL env vars
- * are applied — including ones like ANTHROPIC_BASE_URL that would be dangerous
+ * are applied — including ones like OPENAI_BASE_URL that would be dangerous
  * from project-scoped settings.
  *
  * For project-scoped sources (projectSettings, localSettings), only safe env vars
@@ -128,7 +145,7 @@ export function applySafeConfigEnvironmentVariables(): void {
   // Capture CCD spawn-env keys before any settings.env is applied (once).
   if (ccdSpawnEnvKeys === undefined) {
     ccdSpawnEnvKeys =
-      process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop'
+      process.env.OPENCLAUDE_ENTRYPOINT === 'claude-desktop'
         ? new Set(Object.keys(process.env))
         : null
   }
@@ -151,14 +168,6 @@ export function applySafeConfigEnvironmentVariables(): void {
     )
   }
 
-  // Compute remote-managed-settings eligibility now, with userSettings and
-  // flagSettings env applied. Eligibility reads CLAUDE_CODE_USE_BEDROCK,
-  // ANTHROPIC_BASE_URL — both settable via settings.env.
-  // getSettingsForSource('policySettings') below consults the remote cache,
-  // which guards on this. The two-phase structure makes the ordering
-  // dependency visible: non-policy env → eligibility → policy env.
-  isRemoteManagedSettingsEligible()
-
   Object.assign(
     process.env,
     filterSettingsEnv(getSettingsForSource('policySettings')?.env),
@@ -171,8 +180,10 @@ export function applySafeConfigEnvironmentVariables(): void {
   // in the safe allowlist. Only policySettings values are guaranteed to survive
   // unchanged (it has the highest merge priority in both loops) — except
   // provider-routing vars, which filterSettingsEnv strips from every source
-  // when CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST is set.
-  const settingsEnv = filterSettingsEnv(getSettings_DEPRECATED()?.env)
+  // when OPENCLAUDE_PROVIDER_MANAGED_BY_HOST is set.
+  const settingsEnv = filterSettingsEnv(
+    withoutProjectScopedCodeModeEnv(getSettings_DEPRECATED()?.env),
+  )
   for (const [key, value] of Object.entries(settingsEnv)) {
     if (SAFE_ENV_VARS.has(key.toUpperCase())) {
       process.env[key] = value
@@ -183,32 +194,40 @@ export function applySafeConfigEnvironmentVariables(): void {
   // settings env and provider profiles. Otherwise apply the active provider
   // profile only when startup did not explicitly select a provider.
   applyOpenRouterConfigToEnv()
-
-  // If the CLI loaded --provider-env-file or parsed --provider before
-  // settings.env was loaded, restore those explicit routing inputs after every
-  // settings merge so saved env cannot clobber the selected provider endpoint
-  // or compatibility key mapping. Reapply --provider last so it keeps the
-  // highest precedence if both flags are present.
-  reapplyRememberedEnvFileValues()
-  reapplyRememberedProviderFlag()
 }
 
 /**
  * Apply environment variables from settings to process.env.
  * This applies ALL environment variables (except provider-routing vars when
- * CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST is set — see filterSettingsEnv) and
+ * OPENCLAUDE_PROVIDER_MANAGED_BY_HOST is set — see filterSettingsEnv) and
  * should only be called after trust is established. This applies potentially
  * dangerous environment variables such as LD_PRELOAD, PATH, etc.
  */
 export function applyConfigEnvironmentVariables(): void {
-  Object.assign(process.env, filterSettingsEnv(getGlobalConfig().env))
+  const previousEnv = { ...process.env }
+  try {
+    Object.assign(process.env, filterSettingsEnv(getGlobalConfig().env))
 
-  Object.assign(process.env, filterSettingsEnv(getSettings_DEPRECATED()?.env))
+    Object.assign(
+      process.env,
+      filterSettingsEnv(
+        withoutProjectScopedCodeModeEnv(getSettings_DEPRECATED()?.env),
+      ),
+    )
 
-  // Keep runtime provider/model env aligned with the saved OpenRouter config.
-  applyOpenRouterConfigToEnv()
-  reapplyRememberedEnvFileValues()
-  reapplyRememberedProviderFlag()
+    // Keep runtime provider/model env aligned with the saved OpenRouter config.
+    applyOpenRouterConfigToEnv()
+  } catch (error) {
+    // Roll back this synchronous merge so the previous route and installed
+    // transport agents still match the effective env.
+    for (const key of new Set([...Object.keys(previousEnv), ...Object.keys(process.env)])) {
+      const value = previousEnv[key]
+      if (process.env[key] === value) continue
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    throw error
+  }
 
   // Clear caches so agents are rebuilt with the new env vars
   clearCACertsCache()

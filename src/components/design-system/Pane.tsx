@@ -2,15 +2,7 @@ import { c as _c } from "react-compiler-runtime";
 import React from 'react';
 import { useIsInsideModal } from '../../context/modalContext.js';
 import { Box } from '../../ink.js';
-import type { Theme } from '../../utils/theme.js';
 import { Divider } from './Divider.js';
-type PaneProps = {
-  children: React.ReactNode;
-  /**
-   * Theme color for the top border line.
-   */
-  color?: keyof Theme;
-};
 
 /**
  * A pane — a region of the terminal that appears below the REPL prompt,
@@ -34,7 +26,8 @@ export function Pane(t0) {
   const $ = _c(9);
   const {
     children,
-    color
+    color,
+    hideBorder = false,
   } = t0;
   if (useIsInsideModal()) {
     let t1;
@@ -46,6 +39,9 @@ export function Pane(t0) {
       t1 = $[1];
     }
     return t1;
+  }
+  if (hideBorder) {
+    return <Box flexDirection="column" paddingX={2}>{children}</Box>;
   }
   let t1;
   if ($[2] !== color) {

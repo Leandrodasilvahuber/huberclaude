@@ -7,10 +7,9 @@ import type { AppState } from '../../state/AppState.js'
 import type { LocalJSXCommandCall } from '../../types/command.js'
 import { getMainLoopModel } from '../../utils/model/model.js'
 import {
-  getActiveProvider,
-  getActiveProviderId,
-  resolveActiveProviderApiKey,
-  saveProviderSettings,
+  OPENROUTER_LABEL,
+  resolveOpenRouterApiKey,
+  saveOpenRouterConfig,
 } from '../../utils/openclaudeConfig.js'
 import { OpenRouterModelPicker } from './OpenRouterModelPicker.js'
 
@@ -19,11 +18,11 @@ export type OnDone = (
   options?: { display?: CommandResultDisplay },
 ) => void
 
-/** Persist the model for the active provider and point the session at it. */
+/** Persist the model and point the session at it. */
 export function persistOpenRouterModel(model: string): void {
   // OPENAI_MODEL takes precedence over settings.model for the OpenAI shim.
   process.env.OPENAI_MODEL = model
-  saveProviderSettings(getActiveProviderId(), { model })
+  saveOpenRouterConfig({ model })
 }
 
 export function useSetOpenRouterModel(onDone: OnDone): (model: string) => void {
@@ -42,7 +41,7 @@ export function useSetOpenRouterModel(onDone: OnDone): (model: string) => void {
       mainLoopModel: model,
       mainLoopModelForSession: null,
     }))
-    onDone(`Set model to ${chalk.bold(model)} (${getActiveProvider().label})`)
+    onDone(`Set model to ${chalk.bold(model)} (${OPENROUTER_LABEL})`)
   }
 }
 
@@ -79,7 +78,7 @@ function ShowModelAndClose({ onDone }: { onDone: OnDone }) {
   const mainLoopModel = useAppState((s: AppState) => s.mainLoopModel)
   React.useEffect(() => {
     onDone(
-      `Current ${getActiveProvider().label} model: ${chalk.bold(mainLoopModel ?? getMainLoopModel())}`,
+      `Current ${OPENROUTER_LABEL} model: ${chalk.bold(mainLoopModel ?? getMainLoopModel())}`,
       { display: 'system' },
     )
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -96,14 +95,14 @@ export const call: LocalJSXCommandCall = async (onDone, _context, args) => {
 
   if (COMMON_HELP_ARGS.includes(trimmedArgs)) {
     onDone(
-      `Run /model to pick a ${getActiveProvider().label} model, or /model <model-id> to set it directly. Use /provedor to switch provider.`,
+      `Run /model to pick a ${OPENROUTER_LABEL} model, or /model <model-id> to set it directly.`,
       { display: 'system' },
     )
     return
   }
 
-  if (!resolveActiveProviderApiKey()) {
-    onDone(`No ${getActiveProvider().label} API key configured. Run /provedor first.`, {
+  if (!resolveOpenRouterApiKey()) {
+    onDone(`No ${OPENROUTER_LABEL} API key configured. Run /login first.`, {
       display: 'system',
     })
     return

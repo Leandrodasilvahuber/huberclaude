@@ -1,14 +1,11 @@
-import { feature } from 'bun:bundle'
 import { randomBytes } from 'crypto'
 import { execa } from 'execa'
 import { basename, extname, isAbsolute, join } from 'path'
+import { IMAGE_TARGET_RAW_SIZE } from '../constants/apiLimits.js'
 import {
-  IMAGE_MAX_HEIGHT,
-  IMAGE_MAX_WIDTH,
-  IMAGE_TARGET_RAW_SIZE,
-} from '../constants/apiLimits.js'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import { getImageProcessor } from '../tools/FileReadTool/imageProcessor.js'
+  convertBmpToPng,
+  ImageProcessorUnavailableError,
+} from '../tools/FileReadTool/imageProcessor.js'
 import { logForDebugging } from './debug.js'
 import { execFileNoThrowWithCwd } from './execFileNoThrow.js'
 import { getFsImplementation } from './fsOperations.js'
@@ -70,9 +67,9 @@ function getClipboardCommands() {
   const platform = process.platform as SupportedPlatform
 
   // Platform-specific temporary file paths
-  // Use CLAUDE_CODE_TMPDIR if set, otherwise fall back to platform defaults
+  // Use OPENCLAUDE_TMPDIR if set, otherwise fall back to platform defaults
   const baseTmpDir =
-    process.env.CLAUDE_CODE_TMPDIR ||
+    process.env.OPENCLAUDE_TMPDIR ||
     (platform === 'win32' ? process.env.TEMP || 'C:\\Temp' : '/tmp')
   const screenshotFilename = 'claude_cli_latest_screenshot.png'
   const tempPaths: Record<SupportedPlatform, string> = {
@@ -133,10 +130,11 @@ export const CLIPBOARD_IMAGE_PASTE_GENERIC_ERROR =
 /**
  * User-facing text for a clipboard image paste that found bytes but could
  * not attach them. Resize/API-limit failures keep their message so Alt+V
- * does not collapse to "No image found".
+ * does not collapse to "No image found". Missing-processor failures retain
+ * their installation guidance.
  */
 export function formatClipboardImagePasteError(error: unknown): string {
-  return error instanceof ImageResizeError
+  return error instanceof ImageResizeError || error instanceof ImageProcessorUnavailableError
     ? error.message
     : CLIPBOARD_IMAGE_PASTE_GENERIC_ERROR
 }
@@ -151,10 +149,11 @@ export function logClipboardImagePasteRejection(error: unknown): void {
 
 /**
  * Native NSPasteboard path and the osascript/PowerShell path share this:
- * ImageResizeError is an admission failure, not "native reader unavailable".
+ * ImageResizeError and ImageProcessorUnavailableError describe attachment
+ * failures, not an empty clipboard or an unavailable native reader.
  */
 export function rethrowIfClipboardResizeError(error: unknown): void {
-  if (error instanceof ImageResizeError) {
+  if (error instanceof ImageResizeError || error instanceof ImageProcessorUnavailableError) {
     throw error
   }
 }
@@ -224,23 +223,6 @@ export async function hasImageInClipboard(): Promise<boolean> {
   if (process.platform !== 'darwin') {
     return false
   }
-  if (
-    feature('NATIVE_CLIPBOARD_IMAGE') &&
-    getFeatureValue_CACHED_MAY_BE_STALE('tengu_collage_kaleidoscope', true)
-  ) {
-    // Native NSPasteboard check (~0.03ms warm). Fall through to osascript
-    // when the module/export is missing. Catch a throw too: it would surface
-    // as an unhandled rejection in useClipboardImageHint's setTimeout.
-    try {
-      const { getNativeModule } = await import('image-processor-napi')
-      const hasImage = getNativeModule()?.hasClipboardImage
-      if (hasImage) {
-        return hasImage()
-      }
-    } catch (e) {
-      logError(e as Error)
-    }
-  }
   const result = await execFileNoThrowWithCwd('osascript', [
     '-e',
     'the clipboard as «class PNGf»',
@@ -249,37 +231,9 @@ export async function hasImageInClipboard(): Promise<boolean> {
 }
 
 export async function getImageFromClipboard(): Promise<ImageWithDimensions | null> {
-  // Fast path: native NSPasteboard reader (macOS only). Reads PNG bytes
-  // directly in-process and downsamples via CoreGraphics if over the
-  // dimension cap. ~5ms cold, sub-ms warm — vs. ~1.5s for the osascript
-  // path below. Throws if the native module is unavailable, in which case
-  // the catch block falls through to osascript. A `null` return from the
-  // native call is authoritative (clipboard has no image).
-  if (
-    feature('NATIVE_CLIPBOARD_IMAGE') &&
-    process.platform === 'darwin' &&
-    getFeatureValue_CACHED_MAY_BE_STALE('tengu_collage_kaleidoscope', true)
-  ) {
-    try {
-      const { getNativeModule } = await import('image-processor-napi')
-      const readClipboard = getNativeModule()?.readClipboardImage
-      if (!readClipboard) {
-        throw new Error('native clipboard reader unavailable')
-      }
-      const native = readClipboard(IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT)
-      if (!native) {
-        return null
-      }
-      return await clipboardImageFromNativePng(native)
-    } catch (e) {
-      rethrowIfClipboardResizeError(e)
-      logError(e as Error)
-      // Fall through to osascript fallback.
-    }
-  }
-
   const { commands, screenshotPath } = getClipboardCommands()
   let screenshotSaved = false
+  let imageRead = false
   try {
     // Check if clipboard has image.
     const checkResult = await execa(commands.checkImage, {
@@ -304,6 +258,7 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
 
     // Read the image and convert to base64
     let imageBuffer = getFsImplementation().readFileBytesSync(screenshotPath)
+    imageRead = true
 
     // BMP is not supported by the API — convert to PNG via Sharp.
     // This handles WSL2 where Windows copies images as BMP by default.
@@ -312,8 +267,7 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
       imageBuffer[0] === 0x42 &&
       imageBuffer[1] === 0x4d
     ) {
-      const sharp = await getImageProcessor()
-      imageBuffer = await sharp(imageBuffer).png().toBuffer()
+      imageBuffer = await convertBmpToPng(imageBuffer)
     }
 
     // Resize if needed to stay under 5MB API limit
@@ -334,6 +288,9 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     }
   } catch (e) {
     rethrowIfClipboardResizeError(e)
+    // Bytes were found: a conversion failure is not an empty clipboard.
+    // The notification formatter redacts unknown processing errors.
+    if (imageRead) throw e
     return null
   } finally {
     if (screenshotSaved) {
@@ -493,8 +450,7 @@ export async function tryReadImageFromPath(
     imageBuffer[0] === 0x42 &&
     imageBuffer[1] === 0x4d
   ) {
-    const sharp = await getImageProcessor()
-    imageBuffer = await sharp(imageBuffer).png().toBuffer()
+    imageBuffer = await convertBmpToPng(imageBuffer)
   }
 
   // Resize if needed to stay under 5MB API limit

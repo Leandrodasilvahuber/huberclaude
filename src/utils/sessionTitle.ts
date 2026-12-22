@@ -17,7 +17,6 @@ import { getIsNonInteractiveSession } from '../bootstrap/state.js'
 import { logEvent } from '../services/analytics/index.js'
 import { queryHaiku } from '../services/api/claude.js'
 import type { Message } from '../types/message.js'
-import { modelSupportsStructuredOutputs } from './betas.js'
 import { createCombinedAbortSignal } from './combinedAbortSignal.js'
 import { logForDebugging } from './debug.js'
 import { safeParseJSON } from './json.js'
@@ -86,17 +85,6 @@ Bad (wrong case): {"title": "Fix Login Button On Mobile"}`
 
 const titleSchema = lazySchema(() => z.object({ title: z.string() }))
 
-const SESSION_TITLE_OUTPUT_FORMAT = {
-  type: 'json_schema',
-  schema: {
-    type: 'object',
-    properties: {
-      title: { type: 'string' },
-    },
-    required: ['title'],
-    additionalProperties: false,
-  },
-} as const
 
 type SessionTitleFallback =
   | 'strict_json'
@@ -379,7 +367,7 @@ function logSessionTitleDiagnostic({
 
 /**
  * Generate a sentence-case session title from a description or first message.
- * Returns null for empty input and otherwise falls back to OpenClaude when
+ * Returns null for empty input and otherwise falls back to HuberClaude when
  * provider output cannot be turned into a safe short title.
  *
  * @param description - The user's first message or a description of the session
@@ -394,9 +382,7 @@ export async function generateSessionTitle(
 
   const model = getSmallFastModel()
   const provider = getAPIProvider()
-  const outputFormat = modelSupportsStructuredOutputs(model)
-    ? SESSION_TITLE_OUTPUT_FORMAT
-    : undefined
+  const outputFormat = undefined
   const titleSignal = createCombinedAbortSignal(signal, {
     timeoutMs: SESSION_TITLE_TIMEOUT_MS,
   })

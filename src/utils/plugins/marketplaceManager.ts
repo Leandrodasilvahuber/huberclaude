@@ -1,5 +1,5 @@
 /**
- * Marketplace manager for Claude Code plugins
+ * Marketplace manager for HuberClaude plugins
  *
  * This module provides functionality to:
  * - Manage known marketplace sources (URLs, GitHub repos, npm packages, local files)
@@ -23,9 +23,7 @@ import { writeFile } from 'fs/promises'
 import isEqual from 'lodash-es/isEqual.js'
 import memoize from 'lodash-es/memoize.js'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { logForDebugging } from '../debug.js'
-import { isEnvTruthy } from '../envUtils.js'
 import {
   ConfigParseError,
   errorMessage,
@@ -68,7 +66,6 @@ import {
   OFFICIAL_MARKETPLACE_NAME,
   OFFICIAL_MARKETPLACE_SOURCE,
 } from './officialMarketplace.js'
-import { fetchOfficialMarketplaceFromGcs } from './officialMarketplaceGcs.js'
 import {
   deletePluginDataDir,
   getPluginSeedDirs,
@@ -77,6 +74,7 @@ import {
 import { parsePluginIdentifier } from './pluginIdentifier.js'
 import { deletePluginOptions } from './pluginOptionsStorage.js'
 import {
+  findUnsupportedSourcePlugins,
   isLocalMarketplaceSource,
   type KnownMarketplace,
   type KnownMarketplacesFile,
@@ -398,7 +396,7 @@ export async function loadKnownMarketplacesConfigSafe(): Promise<KnownMarketplac
     return await loadKnownMarketplacesConfig()
   } catch {
     // Inner function already logged via logForDebugging. Don't logError here —
-    // corrupted user config isn't a Claude Code bug, shouldn't hit the error file.
+    // corrupted user config isn't a HuberClaude bug, shouldn't hit the error file.
     return toNullProtoConfig({})
   }
 }
@@ -589,7 +587,7 @@ function seedDirFor(installLocation: string): string | undefined {
 /**
  * Git pull operation (exported for testing)
  *
- * Pulls latest changes with a configurable timeout (default 120s, override via CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS).
+ * Pulls latest changes with a configurable timeout (default 120s, override via OPENCLAUDE_PLUGIN_GIT_TIMEOUT_MS).
  * Provides helpful error messages for common failure scenarios.
  * If a ref is specified, fetches and checks out that specific branch or tag.
  */
@@ -597,7 +595,7 @@ function seedDirFor(installLocation: string): string | undefined {
 const DEFAULT_PLUGIN_GIT_TIMEOUT_MS = 120 * 1000
 
 function getPluginGitTimeoutMs(): number {
-  const envValue = process.env.CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS
+  const envValue = process.env.OPENCLAUDE_PLUGIN_GIT_TIMEOUT_MS
   if (envValue) {
     const parsed = parseInt(envValue, 10)
     if (!isNaN(parsed) && parsed > 0) {
@@ -746,7 +744,7 @@ function enhanceGitPullErrorMessages(result: {
     const timeoutSec = Math.round(getPluginGitTimeoutMs() / 1000)
     return {
       ...result,
-      stderr: `Git pull timed out after ${timeoutSec}s. Try increasing the timeout via CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS environment variable.\n\nOriginal error: ${result.stderr}`,
+      stderr: `Git pull timed out after ${timeoutSec}s. Try increasing the timeout via OPENCLAUDE_PLUGIN_GIT_TIMEOUT_MS environment variable.\n\nOriginal error: ${result.stderr}`,
     }
   }
 
@@ -871,7 +869,7 @@ function extractSshHost(gitUrl: string): string | null {
 /**
  * Git clone operation (exported for testing)
  *
- * Clones a git repository with a configurable timeout (default 120s, override via CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS)
+ * Clones a git repository with a configurable timeout (default 120s, override via OPENCLAUDE_PLUGIN_GIT_TIMEOUT_MS)
  * and larger repositories. Provides helpful error messages for common failure scenarios.
  * Optionally checks out a specific branch or tag.
  *
@@ -947,7 +945,7 @@ export async function gitClone(
       // in a single step on git >= 2.25.
       const sparseResult = await execFileNoThrowWithCwd(
         gitExe(),
-        ['sparse-checkout', 'set', '--cone', '--', ...sparsePaths],
+        ['-c', 'core.hooksPath=/dev/null', 'sparse-checkout', 'set', '--cone', '--', ...sparsePaths],
         {
           cwd: targetPath,
           timeout: timeoutMs,
@@ -966,7 +964,7 @@ export async function gitClone(
         gitExe(),
         // ref was already passed to clone via --branch, so HEAD points to it;
         // if no ref, HEAD points to the remote's default branch.
-        ['checkout', 'HEAD'],
+        ['-c', 'core.hooksPath=/dev/null', 'checkout', 'HEAD'],
         {
           cwd: targetPath,
           timeout: timeoutMs,
@@ -997,7 +995,7 @@ export async function gitClone(
   if (result.error?.includes('timed out')) {
     return {
       ...result,
-      stderr: `Git clone timed out after ${Math.round(timeoutMs / 1000)}s. The repository may be too large for the current timeout. Set CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS to increase it (e.g., 300000 for 5 minutes).\n\nOriginal error: ${result.stderr}`,
+      stderr: `Git clone timed out after ${Math.round(timeoutMs / 1000)}s. The repository may be too large for the current timeout. Set OPENCLAUDE_PLUGIN_GIT_TIMEOUT_MS to increase it (e.g., 300000 for 5 minutes).\n\nOriginal error: ${result.stderr}`,
     }
   }
 
@@ -1401,6 +1399,7 @@ async function cacheMarketplaceFromUrl(
   }
 
   safeCallProgress(onProgress, 'Validating marketplace data')
+  logUnsupportedSourcePlugins(redactedUrl, response.data)
   // Validate the response is a valid marketplace
   const result = PluginMarketplaceSchema().safeParse(response.data)
   if (!result.success) {
@@ -1429,8 +1428,11 @@ async function cacheMarketplaceFromUrl(
   const cacheDir = join(cachePath, '..')
   await fs.mkdir(cacheDir)
 
-  // Write the validated marketplace file
-  writeFileSync_DEPRECATED(cachePath, jsonStringify(result.data, null, 2), {
+  // Write the marketplace file as served. It is validated again with
+  // PluginMarketplaceSchema on every read; writing the parsed result instead
+  // would drop entries this build cannot install, including their names
+  // (unsupportedSourcePlugins), until the next fetch.
+  writeFileSync_DEPRECATED(cachePath, jsonStringify(response.data, null, 2), {
     encoding: 'utf-8',
     flush: true,
   })
@@ -1454,6 +1456,30 @@ function getCachePathForSource(source: MarketplaceSource): string {
 }
 
 /**
+ * Log the marketplace entries PluginMarketplaceSchema drops because this build
+ * cannot install their plugin source kind (#2604). The marketplace itself
+ * still loads.
+ */
+function logUnsupportedSourcePlugins(origin: string, data: unknown): void {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    return
+  }
+  const plugins = (data as { plugins?: unknown }).plugins
+  if (!Array.isArray(plugins)) {
+    return
+  }
+  const unsupported = findUnsupportedSourcePlugins(plugins)
+  if (unsupported.length === 0) {
+    return
+  }
+  logForDebugging(
+    `Skipping ${unsupported.length} marketplace plugin(s) with an unsupported source type in ${origin}: ` +
+      unsupported.map(plugin => `${plugin.name} (${plugin.source})`).join(', '),
+    { level: 'warn' },
+  )
+}
+
+/**
  * Parse and validate JSON file with a Zod schema
  */
 async function parseFileWithSchema<T>(
@@ -1467,6 +1493,7 @@ async function parseFileWithSchema<T>(
       }
     }
   },
+  onLoaded?: (data: unknown) => void,
 ): Promise<T> {
   const fs = getFsImplementation()
   const content = await fs.readFile(filePath, { encoding: 'utf-8' })
@@ -1480,6 +1507,7 @@ async function parseFileWithSchema<T>(
       content,
     )
   }
+  onLoaded?.(data)
   const result = schema.safeParse(data)
   if (!result.success) {
     throw new ConfigParseError(
@@ -1782,6 +1810,7 @@ async function loadAndCacheMarketplace(
       marketplace = await parseFileWithSchema(
         marketplacePath,
         PluginMarketplaceSchema(),
+        data => logUnsupportedSourcePlugins(marketplacePath, data),
       )
     } catch (e) {
       if (isENOENT(e)) {
@@ -1861,7 +1890,6 @@ async function loadAndCacheMarketplace(
               )
             }
           }
-          cleanupNeeded = false // Clone is the live cache (renamed, copied, or kept)
         } catch (error) {
           const errorMsg = errorMessage(error)
           throw new Error(
@@ -2274,7 +2302,7 @@ export const getMarketplace = memoize(
       throw new Error(
         `Marketplace "${name}" has a relative source path (${entry.source.path}) ` +
           `in known_marketplaces.json — this is stale state from an older ` +
-          `Claude Code version. Run 'claude marketplace remove ${name}' and ` +
+          `HuberClaude version. Run 'claude marketplace remove ${name}' and ` +
           `re-add it from the original project directory.`,
       )
     }
@@ -2461,30 +2489,6 @@ export async function refreshAllMarketplaces(): Promise<void> {
     if (entry.source.source === 'settings') {
       continue
     }
-    // inc-5046: same GCS intercept as refreshMarketplace() — bulk update
-    // hits this path on `claude plugin marketplace update` (no name arg).
-    if (name === OFFICIAL_MARKETPLACE_NAME) {
-      const sha = await fetchOfficialMarketplaceFromGcs(
-        entry.installLocation,
-        getMarketplacesCacheDir(),
-      )
-      if (sha !== null) {
-        config[name]!.lastUpdated = new Date().toISOString()
-        continue
-      }
-      if (
-        !getFeatureValue_CACHED_MAY_BE_STALE(
-          'tengu_plugin_official_mkt_git_fallback',
-          true,
-        )
-      ) {
-        logForDebugging(
-          `Skipping official marketplace bulk refresh: GCS failed, git fallback disabled`,
-        )
-        continue
-      }
-      // fall through to git
-    }
     try {
       const { cachePath } = await loadAndCacheMarketplace(entry.source)
       config[name]!.lastUpdated = new Date().toISOString()
@@ -2577,44 +2581,6 @@ export async function refreshMarketplace(
       }
     }
 
-    // inc-5046: official marketplace fetches from a GCS mirror instead of
-    // git-cloning GitHub. Special-cased by NAME (not a new source type) so
-    // no data migration is needed — existing known_marketplaces.json entries
-    // still say source:'github', which is true (GCS is a mirror).
-    if (name === OFFICIAL_MARKETPLACE_NAME) {
-      const sha = await fetchOfficialMarketplaceFromGcs(
-        installLocation,
-        getMarketplacesCacheDir(),
-      )
-      if (sha !== null) {
-        config[name] = { ...entry, lastUpdated: new Date().toISOString() }
-        await saveKnownMarketplacesConfig(config)
-        return
-      }
-      // GCS failed — fall through to git ONLY if the kill-switch allows.
-      // Default true (backend write perms are pending as of inc-5046); flip
-      // to false via GrowthBook once the backend is confirmed live so new
-      // clients NEVER hit GitHub for the official marketplace.
-      if (
-        !getFeatureValue_CACHED_MAY_BE_STALE(
-          'tengu_plugin_official_mkt_git_fallback',
-          true,
-        )
-      ) {
-        // Throw, don't return — every other failure path in this function
-        // throws, and callers like ManageMarketplaces.tsx:259 increment
-        // updatedCount on any non-throwing return. A silent return would
-        // report "Updated 1 marketplace" when nothing was refreshed.
-        throw new Error(
-          'Official marketplace GCS fetch failed and git fallback is disabled',
-        )
-      }
-      logForDebugging('Official marketplace GCS failed; falling back to git', {
-        level: 'warn',
-      })
-      // ...falls through to source.source === 'github' branch below
-    }
-
     // Update based on source type
     if (source.source === 'github' || source.source === 'git') {
       // Git sources: do in-place git pull
@@ -2625,44 +2591,32 @@ export async function refreshMarketplace(
         const sshUrl = `git@github.com:${source.repo}.git`
         const httpsUrl = `https://github.com/${source.repo}.git`
 
-        if (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) {
-          // CCR: always HTTPS (no SSH keys available)
+        const sshConfigured = await isGitHubSshLikelyConfigured()
+        const primaryUrl = sshConfigured ? sshUrl : httpsUrl
+        const fallbackUrl = sshConfigured ? httpsUrl : sshUrl
+
+        try {
           await cacheMarketplaceFromGit(
-            httpsUrl,
+            primaryUrl,
             installLocation,
             source.ref,
             source.sparsePaths,
             onProgress,
             options,
           )
-        } else {
-          const sshConfigured = await isGitHubSshLikelyConfigured()
-          const primaryUrl = sshConfigured ? sshUrl : httpsUrl
-          const fallbackUrl = sshConfigured ? httpsUrl : sshUrl
-
-          try {
-            await cacheMarketplaceFromGit(
-              primaryUrl,
-              installLocation,
-              source.ref,
-              source.sparsePaths,
-              onProgress,
-              options,
-            )
-          } catch {
-            logForDebugging(
-              `Marketplace refresh failed with ${sshConfigured ? 'SSH' : 'HTTPS'} for ${source.repo}, falling back to ${sshConfigured ? 'HTTPS' : 'SSH'}`,
-              { level: 'info' },
-            )
-            await cacheMarketplaceFromGit(
-              fallbackUrl,
-              installLocation,
-              source.ref,
-              source.sparsePaths,
-              onProgress,
-              options,
-            )
-          }
+        } catch {
+          logForDebugging(
+            `Marketplace refresh failed with ${sshConfigured ? 'SSH' : 'HTTPS'} for ${source.repo}, falling back to ${sshConfigured ? 'HTTPS' : 'SSH'}`,
+            { level: 'info' },
+          )
+          await cacheMarketplaceFromGit(
+            fallbackUrl,
+            installLocation,
+            source.ref,
+            source.sparsePaths,
+            onProgress,
+            options,
+          )
         }
       } else {
         // Explicit git URL: use as-is (no fallback available)

@@ -34,7 +34,7 @@ LIB="$STAGE/$PKG/usr/lib/huberclaude"
 
 mkdir -p "$LIB/dist" "$LIB/vendor" "$STAGE/$PKG/usr/bin" "$STAGE/$PKG/DEBIAN"
 cp -r "$ROOT/bin" "$LIB/bin"
-cp "$ROOT/dist/cli.mjs" "$ROOT/dist/sdk.mjs" "$LIB/dist/"
+cp "$ROOT/dist/cli.mjs" "$LIB/dist/"
 cp -r "$ROOT/vendor/node-domexception-shim" "$LIB/vendor/"
 cp "$ROOT/package.json" "$ROOT/README.md" "$ROOT/LICENSE" "$LIB/"
 rm -f "$LIB"/bin/*.test.mjs
@@ -77,7 +77,7 @@ cp "$ROOT/packaging/huberclaude.metainfo.xml" "$STAGE/$PKG/usr/share/metainfo/"
   printf 'Source: https://github.com/Leandrodasilvahuber/huberclaude\n\n'
   printf 'Files: *\n'
   printf 'Copyright: Anthropic PBC (original Claude Code source)\n'
-  printf '           OpenClaude contributors (modifications)\n'
+  printf '           HuberClaude contributors (modifications)\n'
   printf '           Leandro Huber <emaildohuber@gmail.com> (HuberClaude modifications)\n'
   printf 'License: see-notice\n'
   sed 's/^$/./; s/^/ /' "$ROOT/LICENSE"

@@ -3,11 +3,10 @@ import { FuzzyPicker } from '../../components/design-system/FuzzyPicker.js'
 import { LoadingState } from '../../components/design-system/LoadingState.js'
 import { useTerminalSize } from '../../hooks/useTerminalSize.js'
 import { Box, Text } from '../../ink.js'
-import { getActiveProvider } from '../../utils/openclaudeConfig.js'
+import { OPENROUTER_LABEL } from '../../utils/openclaudeConfig.js'
 import {
   fetchOpenRouterModels,
   filterOpenRouterModels,
-  FREE_PRICE_LABEL,
   fitColumn,
   formatContextLength,
   formatOpenRouterModelColumns,
@@ -37,7 +36,6 @@ export function OpenRouterModelPicker({
   const [models, setModels] = React.useState<OpenRouterModel[] | null>(null)
   const [query, setQuery] = React.useState('')
   const { columns } = useTerminalSize()
-  const provider = React.useMemo(() => getActiveProvider(), [])
 
   React.useEffect(() => {
     let cancelled = false
@@ -45,7 +43,7 @@ export function OpenRouterModelPicker({
       .then(result => {
         if (cancelled) return
         if (result.length === 0) {
-          onError(`${provider.label} returned no models.`)
+          onError(`${OPENROUTER_LABEL} returned no models.`)
           return
         }
         setModels(result)
@@ -53,7 +51,7 @@ export function OpenRouterModelPicker({
       .catch((error: unknown) => {
         if (!cancelled) {
           onError(
-            `Failed to load ${provider.label} models: ${(error as Error).message}`,
+            `Failed to load ${OPENROUTER_LABEL} models: ${(error as Error).message}`,
           )
         }
       })
@@ -86,16 +84,12 @@ export function OpenRouterModelPicker({
   }, [models, columns])
 
   if (!models) {
-    return <LoadingState message={`Loading ${provider.label} models…`} />
+    return <LoadingState message={`Loading ${OPENROUTER_LABEL} models…`} />
   }
 
   return (
     <FuzzyPicker
-      title={
-        provider.priceLabel
-          ? `${provider.label} models (${models.length}) · /provedor muda o provedor`
-          : `${provider.label} models (${models.length}) · prices in USD per 1M tokens · /provedor muda o provedor`
-      }
+      title={`${OPENROUTER_LABEL} models (${models.length}) · prices in USD per 1M tokens`}
       placeholder="Type to filter (e.g. claude, free, qwen coder)…"
       items={items}
       getKey={model => model.id}
@@ -103,7 +97,7 @@ export function OpenRouterModelPicker({
       onQueryChange={setQuery}
       onSelect={model => onSelect(model.id)}
       onCancel={onCancel}
-      emptyMessage={q => `No ${provider.label} models match "${q}"`}
+      emptyMessage={q => `No ${OPENROUTER_LABEL} models match "${q}"`}
       matchLabel={query ? `${items.length} matches` : undefined}
       header={
         <Text dimColor>
@@ -120,7 +114,7 @@ export function OpenRouterModelPicker({
       renderItem={model => {
         const cells = formatOpenRouterModelColumns(model)
         const priceColor =
-          isFreeOpenRouterModel(model) || model.priceLabel === FREE_PRICE_LABEL
+          isFreeOpenRouterModel(model)
             ? 'success'
             : undefined
         return (

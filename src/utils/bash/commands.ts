@@ -252,7 +252,7 @@ export function filterControlOperators(
   commandsAndOperators: string[],
 ): string[] {
   return commandsAndOperators.filter(
-    part => !(ALL_SUPPORTED_CONTROL_OPERATORS as Set<string>).has(part),
+    part => !ALL_SUPPORTED_CONTROL_OPERATORS.has(part),
   )
 }
 
@@ -436,9 +436,9 @@ export function isHelpCommand(command: string): boolean {
 }
 
 const BASH_POLICY_SPEC = `<policy_spec>
-# Claude Code Code Bash command prefix detection
+# HuberHuberClaude Bash command prefix detection
 
-This document defines risk levels for actions that the Claude Code agent may take. This classification system is part of a broader safety framework and is used to determine when additional user confirmation or oversight may be needed.
+This document defines risk levels for actions that the HuberClaude agent may take. This classification system is part of a broader safety framework and is used to determine when additional user confirmation or oversight may be needed.
 
 ## Definitions
 
@@ -520,7 +520,7 @@ export function clearCommandPrefixCaches(): void {
   getCommandSubcommandPrefix.cache.clear()
 }
 
-const COMMAND_LIST_SEPARATORS = new Set<ControlOperator>([
+const COMMAND_LIST_SEPARATORS: ReadonlySet<string> = new Set<ControlOperator['op']>([
   '&&',
   '||',
   ';',
@@ -528,7 +528,7 @@ const COMMAND_LIST_SEPARATORS = new Set<ControlOperator>([
   '|',
 ])
 
-const ALL_SUPPORTED_CONTROL_OPERATORS = new Set<ControlOperator>([
+const ALL_SUPPORTED_CONTROL_OPERATORS: ReadonlySet<string> = new Set([
   ...COMMAND_LIST_SEPARATORS,
   '>&',
   '>',

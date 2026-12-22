@@ -1,10 +1,6 @@
-import { CLAUDE_OPUS_4_8_CONFIG } from '../model/configs.js'
-import { getAPIProvider } from '../model/providers.js'
+import { getConfiguredOpenAIModel } from '../../services/api/providerConfig.js'
 
-// @[MODEL LAUNCH]: Update the fallback model below.
-// When the user has never set teammateDefaultModel in /config, new teammates
-// use Opus 4.8. Must be provider-aware so Bedrock/Vertex/Foundry customers get
-// the correct model ID.
+/** Sem teammateDefaultModel em /config, os agentes usam o modelo da sessão. */
 export function getHardcodedTeammateModelFallback(): string {
-  return CLAUDE_OPUS_4_8_CONFIG[getAPIProvider()]
+  return getConfiguredOpenAIModel()
 }

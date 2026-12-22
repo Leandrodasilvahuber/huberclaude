@@ -658,7 +658,7 @@ export function ManageMarketplaces({
         {/* Show explanatory text at the bottom when auto-update is enabled */}
         {!isUpdating && !shouldSkipPluginAutoupdate() && selectedMarketplace.autoUpdate && <Box marginTop={1}>
               <Text dimColor>
-                Auto-update enabled. Claude Code will automatically update this
+                Auto-update enabled. HuberClaude will automatically update this
                 marketplace and its installed plugins.
               </Text>
             </Box>}
@@ -759,10 +759,6 @@ export function ManageMarketplaces({
       <ManageMarketplacesKeyHints exitState={exitState} hasPendingActions={hasPendingChanges()} />
     </Box>;
 }
-type ManageMarketplacesKeyHintsProps = {
-  exitState: Props['exitState'];
-  hasPendingActions: boolean;
-};
 function ManageMarketplacesKeyHints(t0) {
   const $ = _c(18);
   const {

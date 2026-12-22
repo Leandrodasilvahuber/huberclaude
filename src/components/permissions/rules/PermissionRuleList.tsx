@@ -1,9 +1,8 @@
-import { feature } from 'bun:bundle';
 import { c as _c } from "react-compiler-runtime";
 import chalk from 'chalk';
 import figures from 'figures';
 import * as React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAppState, useSetAppState } from 'src/state/AppState.js';
 import { applyPermissionUpdate, persistPermissionUpdate } from 'src/utils/permissions/PermissionUpdate.js';
 import type { PermissionUpdate, PermissionUpdateDestination } from 'src/utils/permissions/PermissionUpdateSchema.js';
@@ -12,11 +11,8 @@ import { Select, type OptionWithDescription } from '../../../components/CustomSe
 import { PRODUCT_DISPLAY_NAME } from '../../../constants/product.js';
 import { useExitOnCtrlCDWithKeybindings } from '../../../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { useSearchInput } from '../../../hooks/useSearchInput.js';
-import type { KeyboardEvent } from '../../../ink/events/keyboard-event.js';
 import { Box, Text, useTerminalFocus } from '../../../ink.js';
 import { useKeybinding } from '../../../keybindings/useKeybinding.js';
-import { type AutoModeDenial, getAutoModeDenials } from '../../../utils/autoModeDenials.js';
-import type { PermissionMode } from '../../../utils/permissions/PermissionMode.js';
 import { permissionModeTitle } from '../../../utils/permissions/PermissionMode.js';
 import type { PermissionBehavior, PermissionRule, PermissionRuleValue } from '../../../utils/permissions/PermissionRule.js';
 import { permissionRuleValueToString } from '../../../utils/permissions/permissionRuleParser.js';
@@ -34,10 +30,9 @@ import { PermissionModeTab } from './PermissionModeTab.js';
 import { PermissionRuleDescription } from './PermissionRuleDescription.js';
 import { PermissionRuleInput } from './PermissionRuleInput.js';
 import type { ManageablePermissionMode } from './permissionModeOptions.js';
-import { RecentDenialsTab } from './RecentDenialsTab.js';
 import { RemoveWorkspaceDirectory } from './RemoveWorkspaceDirectory.js';
 import { WorkspaceTab } from './WorkspaceTab.js';
-type TabType = 'mode' | 'recent' | 'allow' | 'ask' | 'deny' | 'workspace';
+type TabType = 'mode' | 'allow' | 'ask' | 'deny' | 'workspace';
 type RuleTabType = Extract<TabType, 'allow' | 'ask' | 'deny'>;
 type RuleOption = OptionWithDescription<string>;
 type RulesOptionsResult = {
@@ -47,14 +42,6 @@ type RulesOptionsResult = {
 type ValidatedRule = {
   ruleValue: PermissionRuleValue;
   ruleBehavior: PermissionBehavior;
-};
-type DenialState = {
-  approved: Set<number>;
-  retry: Set<number>;
-  denials: readonly AutoModeDenial[];
-};
-type RuleSourceTextProps = {
-  rule: PermissionRule;
 };
 function RuleSourceText(t0) {
   const $ = _c(4);
@@ -500,24 +487,14 @@ type Props = {
     metaMessages?: string[];
   }) => void;
   initialTab?: TabType;
-  onRetryDenials?: (commands: string[]) => void;
 };
 export function PermissionRuleList(t0: Props): React.ReactNode {
   const $ = _c(140);
   const {
     onExit,
-    initialTab,
-    onRetryDenials
+    initialTab
   } = t0;
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = getAutoModeDenials();
-    $[0] = t1;
-  } else {
-    t1 = $[0];
-  }
-  const hasDenials = t1.length > 0;
-  const defaultTab = initialTab ?? (hasDenials ? "recent" : "mode");
+  const defaultTab = initialTab ?? "mode";
   let t2;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
     t2 = [];
@@ -529,28 +506,6 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
   const toolPermissionContext = useAppState(_temp);
   const setAppState = useSetAppState();
   const isTerminalFocused = useTerminalFocus();
-  let t3;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
-      approved: new Set<number>(),
-      retry: new Set<number>(),
-      denials: [] as readonly AutoModeDenial[]
-    };
-    $[2] = t3;
-  } else {
-    t3 = $[2];
-  }
-  const denialStateRef = useRef<DenialState>(t3);
-  let t4;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = s_0 => {
-      denialStateRef.current = s_0;
-    };
-    $[3] = t4;
-  } else {
-    t4 = $[3];
-  }
-  const handleDenialStateChange = t4;
   const [selectedRule, setSelectedRule] = useState<PermissionRule | undefined>(undefined);
   const [lastFocusedRuleKey, setLastFocusedRuleKey] = useState<string | undefined>(undefined);
   const [addingRuleToTab, setAddingRuleToTab] = useState<RuleTabType | null>(null);
@@ -855,24 +810,10 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
     });
   }, [requestPermissionModeChange, setAppState, toolPermissionContext]);
   let tRulesCancel;
-  if ($[122] !== changes || $[123] !== onExit || $[124] !== onRetryDenials) {
+  if ($[122] !== changes || $[123] !== onExit) {
     tRulesCancel = () => {
-      const s_1 = denialStateRef.current;
-      const denialsFor = (set: Set<number>) => Array.from(set).map(idx => s_1.denials[idx]).filter(_temp2);
-      const retryDenials = denialsFor(s_1.retry);
-      if (retryDenials.length > 0) {
-        const commands = retryDenials.map(_temp3);
-        onRetryDenials?.(commands);
-        onExit(undefined, {
-          shouldQuery: true,
-          metaMessages: [`Permission granted for: ${commands.join(", ")}. You may now retry ${commands.length === 1 ? "this command" : "these commands"} if you would like.`]
-        });
-        return;
-      }
-      const approvedDenials = denialsFor(s_1.approved);
-      if (approvedDenials.length > 0 || changes.length > 0) {
-        const approvedMsg = approvedDenials.length > 0 ? [`Approved ${approvedDenials.map(_temp4).join(", ")}`] : [];
-        onExit([...approvedMsg, ...changes].join("\n"));
+      if (changes.length > 0) {
+        onExit(changes.join("\n"));
       } else {
         onExit("Permissions dialog dismissed", {
           display: "system"
@@ -881,7 +822,6 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
     };
     $[122] = changes;
     $[123] = onExit;
-    $[124] = onRetryDenials;
     $[125] = tRulesCancel;
   } else {
     tRulesCancel = $[125];
@@ -1129,7 +1069,7 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
     t22 = $[81];
   }
   const sharedRulesProps = t22;
-  const isHidden = !!selectedRule || !!addingRuleToTab || !!validatedRule || isAddingWorkspaceDirectory || !!removingDirectory;
+  const isHidden = false;
   const t23 = !isSearchMode;
   let tModeTab;
   if ($[132] !== handleHeaderFocusChange || $[133] !== handleModeChange || $[134] !== handleRulesCancel || $[135] !== modeMessage || $[136] !== toolPermissionContext) {
@@ -1142,13 +1082,6 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
     $[137] = tModeTab;
   } else {
     tModeTab = $[137];
-  }
-  let t24;
-  if ($[82] === Symbol.for("react.memo_cache_sentinel")) {
-    t24 = <Tab id="recent" title="Recently denied"><RecentDenialsTab onHeaderFocusChange={handleHeaderFocusChange} onStateChange={handleDenialStateChange} /></Tab>;
-    $[82] = t24;
-  } else {
-    t24 = $[82];
   }
   let t25;
   if ($[83] !== sharedRulesProps) {
@@ -1191,8 +1124,8 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
     t29 = $[92];
   }
   let t30;
-  if ($[93] !== defaultTab || $[94] !== isHidden || $[95] !== t23 || $[96] !== t25 || $[97] !== t26 || $[98] !== t27 || $[99] !== t29 || $[138] !== t24 || $[139] !== tModeTab) {
-    t30 = <Tabs title="Permissions:" color="permission" defaultTab={defaultTab} hidden={isHidden} initialHeaderFocused={!hasDenials} navFromContent={t23}>{tModeTab}{t24}{t25}{t26}{t27}{t29}</Tabs>;
+  if ($[93] !== defaultTab || $[94] !== isHidden || $[95] !== t23 || $[96] !== t25 || $[97] !== t26 || $[98] !== t27 || $[99] !== t29 || $[139] !== tModeTab) {
+    t30 = <Tabs title="Permissions:" color="permission" defaultTab={defaultTab} hidden={isHidden} initialHeaderFocused={true} navFromContent={t23}>{tModeTab}{t25}{t26}{t27}{t29}</Tabs>;
     $[93] = defaultTab;
     $[94] = isHidden;
     $[95] = t23;
@@ -1200,7 +1133,6 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
     $[97] = t26;
     $[98] = t27;
     $[99] = t29;
-    $[138] = t24;
     $[139] = tModeTab;
     $[100] = t30;
   } else {
@@ -1208,7 +1140,7 @@ export function PermissionRuleList(t0: Props): React.ReactNode {
   }
   let t31;
   if ($[101] !== defaultTab || $[102] !== exitState.keyName || $[103] !== exitState.pending || $[104] !== headerFocused || $[105] !== isSearchMode) {
-    t31 = <Box marginTop={1} paddingLeft={1}><Text dimColor={true}>{exitState.pending ? <>Press {exitState.keyName} again to exit</> : headerFocused ? <>←/→ tab switch · ↓ return · Esc cancel</> : isSearchMode ? <>Type to filter · Enter/↓ select · ↑ tabs · Esc clear</> : hasDenials && defaultTab === "recent" ? <>Enter approve · r retry · ↑↓ navigate · ←/→ switch · Esc cancel</> : <>↑↓ navigate · Enter select · Type to search · ←/→ switch · Esc cancel</>}</Text></Box>;
+    t31 = <Box marginTop={1} paddingLeft={1}><Text dimColor={true}>{exitState.pending ? <>Press {exitState.keyName} again to exit</> : headerFocused ? <>←/→ tab switch · ↓ return · Esc cancel</> : isSearchMode ? <>Type to filter · Enter/↓ select · ↑ tabs · Esc clear</> : <>↑↓ navigate · Enter select · Type to search · ←/→ switch · Esc cancel</>}</Text></Box>;
     $[101] = defaultTab;
     $[102] = exitState.keyName;
     $[103] = exitState.pending;
@@ -1243,15 +1175,6 @@ function _temp6(opt_0) {
 }
 function _temp5(opt) {
   return opt.value !== "add-new-rule";
-}
-function _temp4(d_1) {
-  return chalk.bold(d_1.display);
-}
-function _temp3(d_0) {
-  return d_0.display;
-}
-function _temp2(d) {
-  return d !== undefined;
 }
 function _temp(s) {
   return s.toolPermissionContext;

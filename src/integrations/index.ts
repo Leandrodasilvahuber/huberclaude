@@ -7,8 +7,6 @@
 // and registry getters trigger it automatically via setRegistryLazyLoader, so
 // startup paths that never read the registry skip the entire graph.
 
-import type { AnthropicProxyDescriptor } from './descriptors.js'
-import type { ProviderPreset } from './generated/integrationManifest.generated.js'
 import {
   setRegistryLazyLoader,
   getAllAnthropicProxies,
@@ -56,43 +54,20 @@ export function ensureIntegrationsLoaded(): void {
 }
 
 function loadIntegrationArtifacts(): void {
-  // Lazy require so the descriptor graph is only evaluated on first use.
-  // Bundled and unbundled runtimes both defer module init until this call
-  // (same pattern as the lazy requires in main.tsx).
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const artifacts =
-    require('./generated/integrationArtifacts.generated.js') as typeof import('./generated/integrationArtifacts.generated.js')
+  // Lazy require: só avalia os descritores no primeiro uso.
+  /* eslint-disable @typescript-eslint/no-require-imports */
+  const { default: openrouter } =
+    require('./gateways/openrouter.js') as typeof import('./gateways/openrouter.js')
+  const modelGroups = [
+    (require('./models/claude.js') as typeof import('./models/claude.js')).default,
+    (require('./models/gpt.js') as typeof import('./models/gpt.js')).default,
+    (require('./models/xai.js') as typeof import('./models/xai.js')).default,
+  ]
+  /* eslint-enable @typescript-eslint/no-require-imports */
 
-  for (const vendor of artifacts.VENDOR_DESCRIPTORS) {
-    if (!getVendor(vendor.id)) {
-      registerVendor(vendor)
-    }
-  }
-
-  for (const gateway of artifacts.GATEWAY_DESCRIPTORS) {
-    if (!getGateway(gateway.id)) {
-      registerGateway(gateway)
-    }
-  }
-
-  for (const anthropicProxy of artifacts.ANTHROPIC_PROXY_DESCRIPTORS as readonly AnthropicProxyDescriptor[]) {
-    if (!getAnthropicProxy(anthropicProxy.id)) {
-      registerAnthropicProxy(anthropicProxy)
-    }
-  }
-
-  for (const brand of artifacts.BRAND_DESCRIPTORS) {
-    if (!getBrand(brand.id)) {
-      registerBrand(brand)
-    }
-  }
-
-  for (const modelGroup of artifacts.MODEL_DESCRIPTOR_GROUPS) {
-    for (const model of modelGroup) {
-      if (!getModel(model.id)) {
-        registerModel(model)
-      }
-    }
+  if (!getGateway(openrouter.id)) registerGateway(openrouter)
+  for (const model of modelGroups.flat()) {
+    if (!getModel(model.id)) registerModel(model)
   }
 }
 
@@ -128,32 +103,13 @@ export {
   _clearRegistryForTesting,
 }
 
-export { routeForPreset, vendorIdForPreset, gatewayIdForPreset } from './compatibility.js'
-export { resolveProfileRoute } from './profileResolver.js'
-export type { ResolvedProfileRoute } from './profileResolver.js'
-export type { ProviderPreset }
-export { PROVIDER_PRESET_MANIFEST } from './generated/integrationManifest.generated.js'
 export {
   getRouteDefaultBaseUrl,
   getRouteDefaultModel,
   getRouteDescriptor,
   getRouteLabel,
-  getRouteProviderTypeLabel,
   getTransportKindForRoute,
-  isCloudflareBaseUrl,
-  isLongcatBaseUrl,
-  normalizeXiaomiMimoBaseUrl,
   resolveActiveRouteIdFromEnv,
   resolveRouteCredentialValue,
   resolveRouteIdFromBaseUrl,
-  routeSupportsApiFormatSelection,
-  routeSupportsAuthHeaders,
-  routeSupportsCustomHeaders,
-  routeShowsAuthHeader,
-  routeShowsAuthHeaderValue,
-  routeShowsCustomHeaders,
 } from './routeMetadata.js'
-export {
-  getProviderPresetUiMetadata,
-  ORDERED_PROVIDER_PRESETS,
-} from './providerUiMetadata.js'

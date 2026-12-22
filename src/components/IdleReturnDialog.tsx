@@ -4,12 +4,6 @@ import { Box, Text } from '../ink.js';
 import { formatTokens } from '../utils/format.js';
 import { Select } from './CustomSelect/index.js';
 import { Dialog } from './design-system/Dialog.js';
-type IdleReturnAction = 'continue' | 'clear' | 'dismiss' | 'never';
-type Props = {
-  idleMinutes: number;
-  totalInputTokens: number;
-  onDone: (action: IdleReturnAction) => void;
-};
 export function IdleReturnDialog(t0) {
   const $ = _c(16);
   const {

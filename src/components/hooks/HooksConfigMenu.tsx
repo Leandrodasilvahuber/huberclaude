@@ -12,11 +12,10 @@ import { c as _c } from "react-compiler-runtime";
  * in-menu for all four types would be a maintenance burden.
  */
 import * as React from 'react';
-import { useCallback, useMemo, useState } from 'react';
+import { useState } from 'react';
 import { PRODUCT_DISPLAY_NAME } from '../../constants/product.js';
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js';
 import { useAppState, useAppStateStore } from 'src/state/AppState.js';
-import type { CommandResultDisplay } from '../../commands.js';
 import { useSettingsChange } from '../../hooks/useSettingsChange.js';
 import { Box, Text } from '../../ink.js';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
@@ -29,26 +28,6 @@ import { SelectEventMode } from './SelectEventMode.js';
 import { SelectHookMode } from './SelectHookMode.js';
 import { SelectMatcherMode } from './SelectMatcherMode.js';
 import { ViewHookMode } from './ViewHookMode.js';
-type Props = {
-  toolNames: string[];
-  onExit: (result?: string, options?: {
-    display?: CommandResultDisplay;
-  }) => void;
-};
-type ModeState = {
-  mode: 'select-event';
-} | {
-  mode: 'select-matcher';
-  event: HookEvent;
-} | {
-  mode: 'select-hook';
-  event: HookEvent;
-  matcher: string;
-} | {
-  mode: 'view-hook';
-  event: HookEvent;
-  hook: IndividualHookConfig;
-};
 type HooksByEventAndMatcher = Record<
   HookEvent,
   Record<string, IndividualHookConfig[]>

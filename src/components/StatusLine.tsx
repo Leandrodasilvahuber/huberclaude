@@ -1,17 +1,15 @@
-import { feature } from 'bun:bundle';
 import * as React from 'react';
 import { memo, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { logEvent } from 'src/services/analytics/index.js';
 import { useAppState, useSetAppState } from 'src/state/AppState.js';
 import type { PermissionMode } from 'src/utils/permissions/PermissionMode.js';
-import { getIsRemoteMode, getKairosActive, getMainThreadAgentType, getOriginalCwd, getSdkBetas, getSessionId } from '../bootstrap/state.js';
+import { getMainThreadAgentType, getOriginalCwd, getSessionId } from '../bootstrap/state.js';
 import { DEFAULT_OUTPUT_STYLE_NAME } from '../constants/outputStyles.js';
 import { useNotifications } from '../context/notifications.js';
 import { getTotalAPIDuration, getTotalCost, getTotalDuration, getTotalInputTokens, getTotalLinesAdded, getTotalLinesRemoved, getTotalOutputTokens } from '../cost-tracker.js';
 import { useMainLoopModel } from '../hooks/useMainLoopModel.js';
 import { type ReadonlySettings, useSettings } from '../hooks/useSettings.js';
 import { Ansi, Box, Text } from '../ink.js';
-import { getRawUtilization } from '../services/claudeAiLimits.js';
 import type { Message } from '../types/message.js';
 import type { StatusLineCommandInput } from '../types/statusLine.js';
 import type { VimMode } from '../types/textInputTypes.js';
@@ -21,16 +19,13 @@ import { getCwd } from '../utils/cwd.js';
 import { logForDebugging } from '../utils/debug.js';
 import { isFullscreenEnvEnabled } from '../utils/fullscreen.js';
 import { createBaseHookInput, executeStatusLineCommand } from '../utils/hooks.js';
-import { getLastAssistantMessage } from '../utils/messages.js';
+import { getLastAssistantMessage, getMessagesAfterCompactBoundary } from '../utils/messages.js';
 import { getRuntimeMainLoopModel, type ModelName, renderModelName } from '../utils/model/model.js';
 import { getCurrentSessionTitle } from '../utils/sessionStorage.js';
 import { doesMostRecentAssistantMessageExceed200k, getCurrentUsage, getUnreportedSessionUsage, type SessionUsage } from '../utils/tokens.js';
 import { getCurrentWorktreeSession } from '../utils/worktree.js';
 import { isVimModeEnabled } from './PromptInput/utils.js';
 export function statusLineShouldDisplay(settings: ReadonlySettings): boolean {
-  // Assistant mode: statusline fields (model, permission mode, cwd) reflect the
-  // REPL/daemon process, not what the agent child is actually running. Hide it.
-  if (feature('KAIROS') && getKairosActive()) return false;
   return settings?.statusLine !== undefined;
 }
 
@@ -93,6 +88,19 @@ export function resolveStatusLineUpdateAction(options: {
   };
 }
 
+/**
+ * Decides whether a periodic refresh tick schedules a status line run: only
+ * when the row is visible and no run is pending or in flight. Ticks never
+ * abort a running command — the 5-second executeCommand timeout applies only
+ * when no signal is passed, and StatusLine always passes its own.
+ */
+export function shouldStatusLineIntervalRefresh(options: {
+  active: boolean;
+  hasPendingUpdate: boolean;
+}): boolean {
+  return options.active && !options.hasPendingUpdate;
+}
+
 export function buildStatusLineCommandInput(permissionMode: PermissionMode, exceeds200kTokens: boolean, settings: ReadonlySettings, messages: Message[], addedDirs: string[], mainLoopModel: ModelName, vimMode?: VimMode): StatusLineCommandInput {
   const agentType = getMainThreadAgentType();
   const worktreeSession = getCurrentWorktreeSession();
@@ -103,28 +111,13 @@ export function buildStatusLineCommandInput(permissionMode: PermissionMode, exce
   });
   const outputStyleName = settings?.outputStyle || DEFAULT_OUTPUT_STYLE_NAME;
   const currentUsage = getCurrentUsage(messages);
-  const contextWindowSize = getContextWindowForModel(runtimeModel, getSdkBetas());
+  const contextWindowSize = getContextWindowForModel(runtimeModel);
   const contextPercentages = calculateContextPercentages(currentUsage, contextWindowSize);
   const totalInputTokens = getTotalInputTokens();
   const totalOutputTokens = getTotalOutputTokens();
   const resolvedTokenTotals = resolveStatusLineTokenTotals(totalInputTokens, totalOutputTokens, getUnreportedSessionUsage(messages));
   const sessionId = getSessionId();
   const sessionName = getCurrentSessionTitle(sessionId);
-  const rawUtil = getRawUtilization();
-  const rateLimits: StatusLineCommandInput['rate_limits'] = {
-    ...(rawUtil.five_hour && {
-      five_hour: {
-        used_percentage: rawUtil.five_hour.utilization * 100,
-        resets_at: rawUtil.five_hour.resets_at
-      }
-    }),
-    ...(rawUtil.seven_day && {
-      seven_day: {
-        used_percentage: rawUtil.seven_day.utilization * 100,
-        resets_at: rawUtil.seven_day.resets_at
-      }
-    })
-  };
   return {
     ...createBaseHookInput(),
     ...(sessionName && {
@@ -160,9 +153,6 @@ export function buildStatusLineCommandInput(permissionMode: PermissionMode, exce
       remaining_percentage: contextPercentages.remaining
     },
     exceeds_200k_tokens: exceeds200kTokens,
-    ...((rateLimits.five_hour || rateLimits.seven_day) && {
-      rate_limits: rateLimits
-    }),
     ...(isVimModeEnabled() && {
       vim: {
         mode: vimMode ?? 'INSERT'
@@ -171,11 +161,6 @@ export function buildStatusLineCommandInput(permissionMode: PermissionMode, exce
     ...(agentType && {
       agent: {
         name: agentType
-      }
-    }),
-    ...(getIsRemoteMode() && {
-      remote: {
-        session_id: getSessionId()
       }
     }),
     ...(worktreeSession && {
@@ -199,7 +184,9 @@ type Props = {
   executeCommand?: typeof executeStatusLineCommand;
 };
 export function getLastAssistantMessageId(messages: Message[]): string | null {
-  return getLastAssistantMessage(messages)?.uuid ?? null;
+  // Returning null at a new compact boundary also invalidates the built-in
+  // and custom status lines before the next assistant response arrives.
+  return getLastAssistantMessage(getMessagesAfterCompactBoundary(messages))?.uuid ?? null;
 }
 function StatusLineInner({
   messagesRef,
@@ -269,6 +256,7 @@ function StatusLineInner({
   const logNextResultRef = useRef(true);
   const hasRunRef = useRef(false);
   const statusLineCommand = settings?.statusLine?.command;
+  const refreshIntervalSeconds = settings?.statusLine?.refreshInterval;
   const previousStatusLineCommandRef = useRef(statusLineCommand);
 
   // Stable update function — reads latest values from refs
@@ -375,13 +363,32 @@ function StatusLineInner({
     if (transition.action === 'schedule') scheduleUpdate();
   }, [active, lastAssistantMessageId, permissionMode, vimMode, mainLoopModel, settings?.outputStyle, additionalWorkingDirectories, statusLineCommand, cancelPendingUpdate, doUpdate, scheduleUpdate]);
 
+  // Periodic refresh: re-run the command on a timer so the line reflects
+  // state that changes without TUI events (e.g. background workers).
+  // Ticks route through the same 300ms-debounced scheduleUpdate used by
+  // event changes; they skip while a run is in flight or scheduled.
+  useEffect(() => {
+    if (!active || refreshIntervalSeconds === undefined) return;
+    const timer = setInterval(() => {
+      if (!shouldStatusLineIntervalRefresh({
+        active: activeRef.current,
+        hasPendingUpdate: debounceTimerRef.current !== undefined || abortControllerRef.current !== undefined
+      })) {
+        return;
+      }
+      scheduleUpdate();
+    }, refreshIntervalSeconds * 1000);
+    return () => clearInterval(timer);
+  }, [active, refreshIntervalSeconds, scheduleUpdate]);
+
   // Separate effect for logging on mount
   useEffect(() => {
     const statusLine = settings?.statusLine;
     if (statusLine) {
       logEvent('tengu_status_line_mount', {
         command_length: statusLine.command.length,
-        padding: statusLine.padding
+        padding: statusLine.padding,
+        refresh_interval: statusLine.refreshInterval
       });
       // Log if status line is configured but disabled by disableAllHooks
       if (settings.disableAllHooks === true) {

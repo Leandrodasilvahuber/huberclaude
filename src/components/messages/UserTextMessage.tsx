@@ -1,6 +1,5 @@
 import { c as _c } from "react-compiler-runtime";
 import { feature } from 'bun:bundle';
-import type { TextBlockParam } from '@anthropic-ai/sdk/resources/index.mjs';
 import * as React from 'react';
 import { NO_CONTENT_MESSAGE } from '../../constants/messages.js';
 import { COMMAND_MESSAGE_TAG, LOCAL_COMMAND_CAVEAT_TAG, TASK_NOTIFICATION_TAG, TEAMMATE_MESSAGE_TAG, TICK_TAG } from '../../constants/xml.js';
@@ -18,14 +17,6 @@ import { UserPlanMessage } from './UserPlanMessage.js';
 import { UserPromptMessage } from './UserPromptMessage.js';
 import { UserResourceUpdateMessage } from './UserResourceUpdateMessage.js';
 import { UserTeammateMessage } from './UserTeammateMessage.js';
-type Props = {
-  addMargin: boolean;
-  param: TextBlockParam;
-  verbose: boolean;
-  planContent?: string;
-  isTranscriptMode?: boolean;
-  timestamp?: string;
-};
 export function UserTextMessage(t0) {
   const $ = _c(49);
   const {
@@ -89,30 +80,6 @@ export function UserTextMessage(t0) {
       t1 = $[8];
     }
     return t1;
-  }
-  if (feature("KAIROS_GITHUB_WEBHOOKS")) {
-    if (param.text.startsWith("<github-webhook-activity>")) {
-      let t1;
-      if ($[9] === Symbol.for("react.memo_cache_sentinel")) {
-        t1 = require("./UserGitHubWebhookMessage.js");
-        $[9] = t1;
-      } else {
-        t1 = $[9];
-      }
-      const {
-        UserGitHubWebhookMessage
-      } = t1 as typeof import('./UserGitHubWebhookMessage.js');
-      let t2;
-      if ($[10] !== addMargin || $[11] !== param) {
-        t2 = <UserGitHubWebhookMessage addMargin={addMargin} param={param} />;
-        $[10] = addMargin;
-        $[11] = param;
-        $[12] = t2;
-      } else {
-        t2 = $[12];
-      }
-      return t2;
-    }
   }
   if (param.text.includes("<bash-input>")) {
     let t1;
@@ -207,54 +174,6 @@ export function UserTextMessage(t0) {
         $[35] = t2;
       } else {
         t2 = $[35];
-      }
-      return t2;
-    }
-  }
-  if (feature("UDS_INBOX")) {
-    if (param.text.includes("<cross-session-message")) {
-      let t1;
-      if ($[36] === Symbol.for("react.memo_cache_sentinel")) {
-        t1 = require("./UserCrossSessionMessage.js");
-        $[36] = t1;
-      } else {
-        t1 = $[36];
-      }
-      const {
-        UserCrossSessionMessage
-      } = t1 as typeof import('./UserCrossSessionMessage.js');
-      let t2;
-      if ($[37] !== addMargin || $[38] !== param) {
-        t2 = <UserCrossSessionMessage addMargin={addMargin} param={param} />;
-        $[37] = addMargin;
-        $[38] = param;
-        $[39] = t2;
-      } else {
-        t2 = $[39];
-      }
-      return t2;
-    }
-  }
-  if (feature("KAIROS") || feature("KAIROS_CHANNELS")) {
-    if (param.text.includes("<channel source=\"")) {
-      let t1;
-      if ($[40] === Symbol.for("react.memo_cache_sentinel")) {
-        t1 = require("./UserChannelMessage.js");
-        $[40] = t1;
-      } else {
-        t1 = $[40];
-      }
-      const {
-        UserChannelMessage
-      } = t1 as typeof import('./UserChannelMessage.js');
-      let t2;
-      if ($[41] !== addMargin || $[42] !== param) {
-        t2 = <UserChannelMessage addMargin={addMargin} param={param} />;
-        $[41] = addMargin;
-        $[42] = param;
-        $[43] = t2;
-      } else {
-        t2 = $[43];
       }
       return t2;
     }

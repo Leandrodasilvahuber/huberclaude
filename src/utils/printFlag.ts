@@ -157,7 +157,6 @@ export function findRootCommandPathIndex(
 }
 
 const MODEL_OWNING_SUBCOMMANDS = [
-  ['aimlapi', 'topup'],
   ['auto-mode', 'critique'],
 ] as const
 

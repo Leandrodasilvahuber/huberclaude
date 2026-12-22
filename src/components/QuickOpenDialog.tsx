@@ -14,10 +14,6 @@ import { highlightFuzzyMatch, highlightMatch } from '../utils/highlightMatch.js'
 import { readFileInRange } from '../utils/readFileInRange.js';
 import { FuzzyPicker } from './design-system/FuzzyPicker.js';
 import { LoadingState } from './design-system/LoadingState.js';
-type Props = {
-  onDone: () => void;
-  onInsert: (text: string) => void;
-};
 const VISIBLE_RESULTS = 8;
 const PREVIEW_LINES = 20;
 

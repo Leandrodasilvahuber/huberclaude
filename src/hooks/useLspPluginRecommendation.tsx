@@ -34,10 +34,6 @@ export type LspRecommendationState = {
   fileExtension: string;
   shownAt: number; // Timestamp for timeout detection
 } | null;
-type UseLspPluginRecommendationResult = {
-  recommendation: LspRecommendationState;
-  handleResponse: (response: 'yes' | 'no' | 'never' | 'disable') => void;
-};
 export function useLspPluginRecommendation() {
   const $ = _c(12);
   const trackedFiles = useAppState(_temp);

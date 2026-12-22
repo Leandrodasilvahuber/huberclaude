@@ -73,6 +73,21 @@ export const TaskStatusSchema = lazySchema(() =>
 )
 export type TaskStatus = z.infer<ReturnType<typeof TaskStatusSchema>>
 
+// Subjects render in the spinner/task list, so they must stay on a single
+// line. Newlines or runs of whitespace in a subject are collapsed to single
+// spaces (the model sometimes emits leading/trailing newlines around the
+// subject, which renders as multi-line spinner rows).
+//
+// Normalization happens at the store boundary (createTask/updateTaskUnsafe
+// write the normalized subject, getTask normalizes existing records on read)
+// rather than inside TaskSchema: a .transform() cannot be converted to JSON
+// Schema by zodToJsonSchema, which runs on every tool schema for every API
+// request. Keeping the advertised schema as plain z.string() preserves the
+// MCP/API surface while still guaranteeing single-line subjects everywhere.
+export function normalizeTaskSubject(subject: string): string {
+  return subject.trim().replace(/\s+/g, ' ')
+}
+
 export const TaskSchema = lazySchema(() =>
   z.object({
     id: z.string(),
@@ -132,7 +147,7 @@ async function writeHighWaterMark(
 
 export function isTodoV2Enabled(): boolean {
   // Force-enable tasks in non-interactive mode (e.g. SDK users who want Task tools over TodoWrite)
-  if (isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_TASKS)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_ENABLE_TASKS)) {
     return true
   }
   return !getIsNonInteractiveSession()
@@ -190,15 +205,15 @@ export async function resetTaskList(taskListId: string): Promise<void> {
 /**
  * Gets the task list ID based on the current context.
  * Priority:
- * 1. CLAUDE_CODE_TASK_LIST_ID - explicit task list ID
+ * 1. OPENCLAUDE_TASK_LIST_ID - explicit task list ID
  * 2. In-process teammate: leader's team name (so teammates share the leader's task list)
- * 3. CLAUDE_CODE_TEAM_NAME - set when running as a process-based teammate
+ * 3. OPENCLAUDE_TEAM_NAME - set when running as a process-based teammate
  * 4. Leader team name - set when the leader creates a team via TeamCreate
  * 5. Session ID - fallback for standalone sessions
  */
 export function getTaskListId(): string {
-  if (process.env.CLAUDE_CODE_TASK_LIST_ID) {
-    return process.env.CLAUDE_CODE_TASK_LIST_ID
+  if (process.env.OPENCLAUDE_TASK_LIST_ID) {
+    return process.env.OPENCLAUDE_TASK_LIST_ID
   }
   // In-process teammates use the leader's team name so they share the same
   // task list that tmux/iTerm2 teammates also resolve to.
@@ -295,7 +310,7 @@ export async function createTask(
     // Read highest ID from disk while holding the lock
     const highestId = await findHighestTaskId(taskListId)
     const id = String(highestId + 1)
-    const task: Task = { id, ...taskData }
+    const task: Task = { ...taskData, subject: normalizeTaskSubject(taskData.subject), id }
     const path = getTaskPath(taskListId, id)
     await writeFile(path, jsonStringify(task, null, 2))
     notifyTasksUpdated()
@@ -315,21 +330,6 @@ export async function getTask(
   try {
     const content = await readFile(path, 'utf-8')
     const data = jsonParse(content) as { status?: string }
-
-    // TEMPORARY: Migrate old status names for existing sessions (internal-only)
-    if (process.env.USER_TYPE === 'ant') {
-      if (data.status === 'open') data.status = 'pending'
-      else if (data.status === 'resolved') data.status = 'completed'
-      // Migrate development task statuses to in_progress
-      else if (
-        data.status &&
-        ['planning', 'implementing', 'reviewing', 'verifying'].includes(
-          data.status,
-        )
-      ) {
-        data.status = 'in_progress'
-      }
-    }
     const parsed = TaskSchema().safeParse(data)
     if (!parsed.success) {
       logForDebugging(
@@ -337,6 +337,12 @@ export async function getTask(
       )
       return null
     }
+    // Existing records may carry subjects with embedded newlines, leading or
+    // trailing whitespace, or isolated whitespace runs (a single tab between
+    // single spaces passes a consecutive-whitespace check); repair them on
+    // read so the spinner/task list stays single-line. The stored JSON is
+    // only rewritten by a later mutation, not by this read.
+    parsed.data.subject = normalizeTaskSubject(parsed.data.subject)
     return parsed.data
   } catch (e) {
     const code = getErrnoCode(e)
@@ -360,7 +366,14 @@ async function updateTaskUnsafe(
   if (!existing) {
     return null
   }
-  const updated: Task = { ...existing, ...updates, id: taskId }
+  const updated: Task = {
+    ...existing,
+    ...updates,
+    subject: updates.subject === undefined
+      ? existing.subject
+      : normalizeTaskSubject(updates.subject),
+    id: taskId,
+  }
   const path = getTaskPath(taskListId, taskId)
   await writeFile(path, jsonStringify(updated, null, 2))
   notifyTasksUpdated()

@@ -8,11 +8,10 @@ function Atualizando({ onDone }: { onDone: OnDone }): React.ReactNode {
   React.useEffect(() => {
     atualizarMelhores()
       .then(({ linhas, lista }) => {
-        const provedores = new Set(lista.map(item => item.provider)).size
         onDone(
           [
             ...linhas,
-            `Lista /melhores atualizada: ${lista.length} modelo(s) ativo(s) em ${provedores} provedor(es).${lista.length ? ' Rode /melhores para escolher um.' : ''}`,
+            `Lista /melhores atualizada: ${lista.length} modelo(s) ativo(s).${lista.length ? ' Rode /melhores para escolher um.' : ''}`,
           ].join('\n'),
           { display: 'system' },
         )
@@ -25,7 +24,7 @@ function Atualizando({ onDone }: { onDone: OnDone }): React.ReactNode {
     // Roda uma vez ao abrir.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-  return <LoadingState message="Buscando e testando modelos grátis nos provedores…" />
+  return <LoadingState message="Buscando e testando modelos grátis do OpenRouter…" />
 }
 
 export const call: LocalJSXCommandCall = async onDone => (

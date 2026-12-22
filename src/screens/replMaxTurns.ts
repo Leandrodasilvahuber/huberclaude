@@ -15,28 +15,10 @@ export {
   resolveReplMaxTurns,
 } from '../utils/replMaxTurns.js'
 
-export function isLocalInteractiveMaxTurnsSession(session: {
-  isRemoteSession: boolean
-  directConnectConfig: unknown
-  sshSession: unknown
-}): boolean {
-  return (
-    !session.isRemoteSession &&
-    !session.directConnectConfig &&
-    !session.sshSession
-  )
-}
-
 export function shouldShowReplMaxTurnsUnlimitedWarning(
   maxTurns: number | undefined,
-  session: {
-    isRemoteSession: boolean
-    directConnectConfig: unknown
-    sshSession: unknown
-  },
 ): boolean {
-  const warning = getReplMaxTurnsWarning(maxTurns)
-  return warning !== undefined && isLocalInteractiveMaxTurnsSession(session)
+  return getReplMaxTurnsWarning(maxTurns) !== undefined
 }
 
 export function shouldContinueBackgroundAfterForegroundQuery({
@@ -88,20 +70,6 @@ export function canRestoreDeferredMaxTurnsCap(
   if (anchor === undefined) return true
   if (anchor === null) return currentMessages.length === 0
   return currentMessages.at(-1)?.uuid === anchor
-}
-
-export function resolveReplMaxTurnsForSession(
-  maxTurns: number | undefined,
-  session: {
-    isRemoteSession: boolean
-    directConnectConfig: unknown
-    sshSession: unknown
-  },
-): number | undefined {
-  if (!isLocalInteractiveMaxTurnsSession(session)) {
-    return undefined
-  }
-  return resolveReplMaxTurns(maxTurns)
 }
 
 export function computeDeferredMaxTurnsCapForBackgroundHandoff(

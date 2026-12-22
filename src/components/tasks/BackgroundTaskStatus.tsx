@@ -1,27 +1,19 @@
 import { c as _c } from "react-compiler-runtime";
 import figures from 'figures';
 import * as React from 'react';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useTerminalSize } from 'src/hooks/useTerminalSize.js';
 import { stringWidth } from 'src/ink/stringWidth.js';
 import { useAppState, useSetAppState } from 'src/state/AppState.js';
 import { enterTeammateView, exitTeammateView } from 'src/state/teammateViewHelpers.js';
-import { isPanelAgentTask } from 'src/tasks/LocalAgentTask/LocalAgentTask.js';
-import { getPillLabel, pillNeedsCta } from 'src/tasks/pillLabel.js';
-import { type BackgroundTaskState, isBackgroundTask, type TaskState } from 'src/tasks/types.js';
+import { getPillLabel } from 'src/tasks/pillLabel.js';
+import { isBackgroundTask, type TaskState } from 'src/tasks/types.js';
 import { calculateHorizontalScrollWindow } from 'src/utils/horizontalScroll.js';
 import { Box, Text } from '../../ink.js';
 import { AGENT_COLOR_TO_THEME_COLOR, AGENT_COLORS, type AgentColorName } from '../../tools/AgentTool/agentColorManager.js';
 import type { Theme } from '../../utils/theme.js';
 import { KeyboardShortcutHint } from '../design-system/KeyboardShortcutHint.js';
 import { shouldHideTasksFooter } from './taskStatusUtils.js';
-type Props = {
-  tasksSelected: boolean;
-  isViewingTeammate?: boolean;
-  teammateFooterIndex?: number;
-  isLeaderIdle?: boolean;
-  onOpenDialog?: (taskId?: string) => void;
-};
 export function BackgroundTaskStatus(t0) {
   const $ = _c(48);
   const {
@@ -215,7 +207,7 @@ export function BackgroundTaskStatus(t0) {
   }
   let t10;
   if ($[43] !== runningTasks) {
-    t10 = pillNeedsCta(runningTasks) && <Text dimColor={true}> · {figures.arrowDown} to view</Text>;
+    t10 = false;
     $[43] = runningTasks;
     $[44] = t10;
   } else {
@@ -269,7 +261,7 @@ function _temp4(s_1) {
   return s_1.expandedView;
 }
 function _temp3(t) {
-  return isBackgroundTask(t) && !(false && isPanelAgentTask(t));
+  return isBackgroundTask(t) && true;
 }
 function _temp2(s_0) {
   return s_0.viewingAgentTaskId;
@@ -277,14 +269,6 @@ function _temp2(s_0) {
 function _temp(s) {
   return s.tasks;
 }
-type AgentPillProps = {
-  name: string;
-  color?: keyof Theme;
-  isSelected: boolean;
-  isViewed: boolean;
-  isIdle: boolean;
-  onClick?: () => void;
-};
 function AgentPill(t0) {
   const $ = _c(19);
   const {

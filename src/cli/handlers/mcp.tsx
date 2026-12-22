@@ -194,7 +194,7 @@ export async function mcpRemoveHandler(name: string, options: {
       await removeMcpConfig(name, scope);
       cleanupSecureStorage();
       process.stdout.write(`Removed MCP server ${name} from ${scope} config\n`);
-      cliOk(`File modified: ${describeMcpConfigFilePath(scope)}`);
+      return cliOk(`File modified: ${describeMcpConfigFilePath(scope)}`);
     }
 
     // If no scope specified, check where the server exists. Membership must be
@@ -248,6 +248,13 @@ export async function mcpRemoveHandler(name: string, options: {
 // mcp list (lines 4641–4688)
 export async function mcpListHandler(): Promise<void> {
   logEvent('tengu_mcp_list', {});
+  // The mcp subcommands skip the session startup that registers built-in
+  // plugins; register them so an enabled built-in plugin's MCP server (e.g.
+  // aimlapi@builtin) is listed and health-checked the way a session sees it.
+  const {
+    initBuiltinPlugins
+  } = await import('../../plugins/bundled/index.js');
+  initBuiltinPlugins();
   const {
     servers: configs
   } = await getAllMcpConfigs();
@@ -279,9 +286,6 @@ export async function mcpListHandler(): Promise<void> {
       } else if (server.type === 'http') {
         // biome-ignore lint/suspicious/noConsole:: intentional console output
         console.log(`${name}: ${server.url} (HTTP) - ${status}`);
-      } else if (server.type === 'claudeai-proxy') {
-        // biome-ignore lint/suspicious/noConsole:: intentional console output
-        console.log(`${name}: ${server.url} - ${status}`);
       } else if (!server.type || server.type === 'stdio') {
         const args = Array.isArray(server.args) ? server.args : [];
         // biome-ignore lint/suspicious/noConsole:: intentional console output
@@ -458,5 +462,5 @@ export async function mcpResetChoicesHandler(): Promise<void> {
     disabledMcpjsonServers: [],
     enableAllProjectMcpServers: false
   }));
-  cliOk('All project-scoped (.mcp.json) server approvals and rejections have been reset.\n' + 'You will be prompted for approval next time you start OpenClaude.');
+  cliOk('All project-scoped (.mcp.json) server approvals and rejections have been reset.\n' + 'You will be prompted for approval next time you start HuberClaude.');
 }

@@ -1,3 +1,4 @@
+import { feature } from 'bun:bundle'
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
 import {
   logEvent,
@@ -19,7 +20,7 @@ import {
 import { FileTooLargeError, readFileInRange } from './readFileInRange.js'
 import { expandPath } from './path.js'
 import { countCharInString } from './stringUtils.js'
-import { count, uniq } from './array.js'
+import { uniq } from './array.js'
 import { getFsImplementation } from './fsOperations.js'
 import { readdir, stat } from 'fs/promises'
 import type { IDESelection } from '../hooks/useIdeSelection.js'
@@ -38,16 +39,13 @@ import {
 import { getPlanFilePath, getPlan } from './plans.js'
 import { getConnectedIdeName } from './ide.js'
 import {
-  filterInjectedMemoryFiles,
   getManagedAndUserConditionalRules,
-  getMemoryFiles,
   getMemoryFilesForNestedDirectory,
   getConditionalRulesForCwdLevelDirectory,
   type MemoryFileInfo,
 } from './claudemd.js'
 import nodePath, { dirname, parse, relative, resolve } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
-import { getViewedTeammateTask } from '../state/selectors.js'
 import { logError } from './log.js'
 import { logAntError } from './debug.js'
 import { isENOENT, toError } from './errors.js'
@@ -65,8 +63,8 @@ import {
 } from 'src/types/textInputTypes.js'
 import { randomUUID, type UUID } from 'crypto'
 import { getSettings_DEPRECATED } from './settings/settings.js'
-import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './model/providers.js'
-import { getEffortEnvOverride, modelSupportsXHighEffort } from './effort.js'
+import { getEnvNumber } from './envUtils.js'
+import { getEffortEnvOverride } from './effort.js'
 import { getSnippetForTwoFileDiff } from 'src/tools/FileEditTool/utils.js'
 import type {
   ContentBlockParam,
@@ -75,12 +73,6 @@ import type {
 } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { maybeResizeAndDownsampleImageBlock } from './imageResizer.js'
 import type { PastedContent } from './config.js'
-import { getGlobalConfig } from './config.js'
-import {
-  getDefaultSonnetModel,
-  getDefaultHaikuModel,
-  getDefaultOpusModel,
-} from './model/model.js'
 import type { ReadResourceResult } from '@modelcontextprotocol/sdk/types.js'
 import { getSkillToolCommands, getMcpSkillCommands } from '../commands.js'
 import type { Command } from '../types/command.js'
@@ -97,17 +89,6 @@ import type { DiscoverySignal } from '../services/skillSearch/signals.js'
 // direct surface in THIS file is the maybe() call gated via spread below. The
 // type-only DiscoverySignal import above is erased at compile time.
 /* eslint-disable @typescript-eslint/no-require-imports */
-const skillSearchModules = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? {
-      featureCheck:
-        require('../services/skillSearch/featureCheck.js') as typeof import('../services/skillSearch/featureCheck.js'),
-      prefetch:
-        require('../services/skillSearch/prefetch.js') as typeof import('../services/skillSearch/prefetch.js'),
-    }
-  : null
-const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
-  ? (require('./permissions/autoModeState.js') as typeof import('./permissions/autoModeState.js'))
-  : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 import {
   MAX_LINES_TO_READ,
@@ -136,8 +117,8 @@ import {
   formatAgentLine,
   shouldInjectAgentListInMessages,
 } from '../tools/AgentTool/prompt.js'
+import { REPL_TOOL_NAME } from '../tools/REPLTool/constants.js'
 import { filterDeniedAgents } from './permissions/permissions.js'
-import { getSubscriptionType } from './auth.js'
 import { mcpInfoFromString } from '../services/mcp/mcpStringUtils.js'
 import {
   matchingRuleForInput,
@@ -153,7 +134,6 @@ import type { TaskType, TaskStatus } from '../Task.js'
 import {
   getOriginalCwd,
   getSessionId,
-  getSdkBetas,
   getTotalCostUSD,
   getTotalOutputTokens,
   getCurrentTurnTokenBudget,
@@ -162,11 +142,8 @@ import {
   setHasExitedPlanMode,
   needsPlanModeExitAttachment,
   setNeedsPlanModeExitAttachment,
-  needsAutoModeExitAttachment,
-  setNeedsAutoModeExitAttachment,
   getLastEmittedDate,
   setLastEmittedDate,
-  getKairosActive,
 } from '../bootstrap/state.js'
 import type { QuerySource } from '../constants/querySource.js'
 import {
@@ -180,10 +157,7 @@ import {
 import {
   getMcpInstructionsDelta,
   isMcpInstructionsDeltaEnabled,
-  type ClientSideInstruction,
 } from './mcpInstructionsDelta.js'
-import { CLAUDE_IN_CHROME_MCP_SERVER_NAME } from './claudeInChrome/common.js'
-import { CHROME_TOOL_SEARCH_INSTRUCTIONS } from './claudeInChrome/prompt.js'
 import type { MCPServerConnection } from '../services/mcp/types.js'
 import type {
   HookEvent,
@@ -208,19 +182,9 @@ import {
 } from './messages.js'
 import { isHumanTurn } from './messagePredicates.js'
 import { isEnvTruthy, getClaudeConfigHomeDir } from './envUtils.js'
-import { feature } from 'bun:bundle'
 /* eslint-disable @typescript-eslint/no-require-imports */
-const BRIEF_TOOL_NAME: string | null =
-  feature('KAIROS') || feature('KAIROS_BRIEF')
-    ? (
-        require('../tools/BriefTool/prompt.js') as typeof import('../tools/BriefTool/prompt.js')
-      ).BRIEF_TOOL_NAME
-    : null
-const sessionTranscriptModule = feature('KAIROS')
-  ? (require('../services/sessionTranscript/sessionTranscript.js') as typeof import('../services/sessionTranscript/sessionTranscript.js'))
-  : null
 /* eslint-enable @typescript-eslint/no-require-imports */
-import { hasUltrathinkKeyword, isUltrathinkEnabled } from './thinking.js'
+import { hasUltrathinkKeyword, isUltrathinkKeywordArmed } from './thinking.js'
 import {
   tokenCountFromLastAPIResponse,
   tokenCountWithEstimation,
@@ -248,26 +212,30 @@ import { memoryAge, memoryFreshnessText } from '../memdir/memoryAge.js'
 import { getAutoMemPath, isAutoMemoryEnabled } from '../memdir/paths.js'
 import { getAgentMemoryDir } from '../tools/AgentTool/agentMemory.js'
 import {
-  readUnreadMessages,
-  markMessagesAsReadByPredicate,
-  isShutdownApproved,
-  isStructuredProtocolMessage,
-  isIdleNotification,
-} from './teammateMailbox.js'
-import {
   getAgentName,
   getAgentId,
   getTeamName,
-  isTeamLead,
 } from './teammate.js'
-import { isInProcessTeammate } from './teammateContext.js'
-import { removeTeammateFromTeamFile } from './swarm/teamHelpers.js'
-import { unassignTeammateTasks } from './tasks.js'
 
-export const TODO_REMINDER_CONFIG = {
-  TURNS_SINCE_WRITE: 10,
-  TURNS_BETWEEN_REMINDERS: 10,
-} as const
+export function getTodoReminderConfig(): {
+  turnsSinceWrite: number
+  turnsBetweenReminders: number
+} {
+  // Per-field precedence: merged-settings value when present, otherwise the
+  // matching environment variable, otherwise the default. Each threshold is
+  // resolved independently so a partial settings object still honors the
+  // field it configures.
+  const config = getSettings_DEPRECATED()?.todoReminder
+
+  return {
+    turnsSinceWrite:
+      config?.turnsSinceWrite ??
+      getEnvNumber('OPENCLAUDE_TODO_REMINDER_TURNS_SINCE_WRITE', 10),
+    turnsBetweenReminders:
+      config?.turnsBetweenReminders ??
+      getEnvNumber('OPENCLAUDE_TODO_REMINDER_TURNS_BETWEEN_REMINDERS', 10),
+  }
+}
 
 export const PLAN_MODE_ATTACHMENT_CONFIG = {
   TURNS_BETWEEN_ATTACHMENTS: 5,
@@ -610,9 +578,6 @@ export type Attachment =
       reminderType: 'full' | 'sparse'
     }
   | {
-      type: 'auto_mode_exit'
-    }
-  | {
       type: 'critical_system_reminder'
       content: string
     }
@@ -778,8 +743,8 @@ export async function getAttachments(
   options?: { skipSkillDiscovery?: boolean },
 ): Promise<Attachment[]> {
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
+    isEnvTruthy(process.env.OPENCLAUDE_DISABLE_ATTACHMENTS) ||
+    isEnvTruthy(process.env.OPENCLAUDE_SIMPLE)
   ) {
     // query.ts:removeFromQueue dequeues these unconditionally after
     // getAttachmentMessages runs — returning [] here silently drops them.
@@ -818,31 +783,6 @@ export async function getAttachments(
             ),
           ),
         ),
-        // Skill discovery on turn 0 (user input as signal). Inter-turn
-        // discovery runs via startSkillDiscoveryPrefetch in query.ts,
-        // gated on write-pivot detection — see skillSearch/prefetch.ts.
-        // feature() here lets DCE drop the 'skill_discovery' string (and the
-        // function it calls) from external builds.
-        //
-        // skipSkillDiscovery gates out the SKILL.md-expansion path
-        // (getMessagesForPromptSlashCommand). When a skill is invoked, its
-        // SKILL.md content is passed as `input` here to extract @-mentions —
-        // but that content is NOT user intent and must not trigger discovery.
-        // Without this gate, a 110KB SKILL.md fires ~3.3s of chunked AKI
-        // queries on every skill invocation (session 13a9afae).
-        ...(feature('EXPERIMENTAL_SKILL_SEARCH') &&
-        skillSearchModules &&
-        !options?.skipSkillDiscovery
-          ? [
-              maybeAttachment('skill_discovery', () =>
-                skillSearchModules.prefetch.getTurnZeroSkillDiscovery(
-                  input,
-                  messages ?? [],
-                  context,
-                ),
-              ),
-            ]
-          : []),
       ]
     : []
 
@@ -924,16 +864,6 @@ export async function getAttachments(
     maybeAttachment('plan_mode_exit', () =>
       getPlanModeExitAttachment(toolUseContext),
     ),
-    ...(feature('TRANSCRIPT_CLASSIFIER')
-      ? [
-          maybeAttachment('auto_mode', () =>
-            getAutoModeAttachments(messages, toolUseContext),
-          ),
-          maybeAttachment('auto_mode_exit', () =>
-            getAutoModeExitAttachment(toolUseContext),
-          ),
-        ]
-      : []),
     maybeAttachment('todo_reminders', () =>
       isTodoV2Enabled()
         ? getTaskReminderAttachments(messages, toolUseContext)
@@ -1328,132 +1258,9 @@ async function getPlanModeExitAttachment(
   return [{ type: 'plan_mode_exit', planFilePath, planExists }]
 }
 
-function getAutoModeAttachmentTurnCount(messages: Message[]): {
-  turnCount: number
-  foundAutoModeAttachment: boolean
-} {
-  let turnsSinceLastAttachment = 0
-  let foundAutoModeAttachment = false
 
-  // Iterate backwards to find most recent auto_mode attachment.
-  // Count HUMAN turns (non-meta, non-tool-result user messages), not assistant
-  // messages — the tool loop in query.ts calls getAttachmentMessages on every
-  // tool round, so a single human turn with 100 tool calls would fire ~20
-  // reminders if we counted assistant messages. Auto mode's target use case is
-  // long agentic sessions, where this accumulated 60-105× per session.
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]
 
-    if (
-      message?.type === 'user' &&
-      !message.isMeta &&
-      !hasToolResultContent(message.message.content)
-    ) {
-      turnsSinceLastAttachment++
-    } else if (
-      message?.type === 'attachment' &&
-      message.attachment.type === 'auto_mode'
-    ) {
-      foundAutoModeAttachment = true
-      break
-    } else if (
-      message?.type === 'attachment' &&
-      message.attachment.type === 'auto_mode_exit'
-    ) {
-      // Exit resets the throttle — treat as if no prior attachment exists
-      break
-    }
-  }
 
-  return { turnCount: turnsSinceLastAttachment, foundAutoModeAttachment }
-}
-
-/**
- * Count auto_mode attachments since the last auto_mode_exit (or from start if no exit).
- * This ensures the full/sparse cycle resets when re-entering auto mode.
- */
-function countAutoModeAttachmentsSinceLastExit(messages: Message[]): number {
-  let count = 0
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]
-    if (message?.type === 'attachment') {
-      if (message.attachment.type === 'auto_mode_exit') {
-        break
-      }
-      if (message.attachment.type === 'auto_mode') {
-        count++
-      }
-    }
-  }
-  return count
-}
-
-async function getAutoModeAttachments(
-  messages: Message[] | undefined,
-  toolUseContext: ToolUseContext,
-): Promise<Attachment[]> {
-  const appState = toolUseContext.getAppState()
-  const permissionContext = appState.toolPermissionContext
-  const inAuto = permissionContext.mode === 'auto'
-  const inPlanWithAuto =
-    permissionContext.mode === 'plan' &&
-    (autoModeStateModule?.isAutoModeActive() ?? false)
-  if (!inAuto && !inPlanWithAuto) {
-    return []
-  }
-
-  // Check if we should attach based on turn count (except for first turn)
-  if (messages && messages.length > 0) {
-    const { turnCount, foundAutoModeAttachment } =
-      getAutoModeAttachmentTurnCount(messages)
-    // Only throttle if we've already sent an auto_mode attachment before
-    // On first turn in auto mode, always attach
-    if (
-      foundAutoModeAttachment &&
-      turnCount < AUTO_MODE_ATTACHMENT_CONFIG.TURNS_BETWEEN_ATTACHMENTS
-    ) {
-      return []
-    }
-  }
-
-  // Determine if this should be a full or sparse reminder
-  const attachmentCount =
-    countAutoModeAttachmentsSinceLastExit(messages ?? []) + 1
-  const reminderType: 'full' | 'sparse' =
-    attachmentCount %
-      AUTO_MODE_ATTACHMENT_CONFIG.FULL_REMINDER_EVERY_N_ATTACHMENTS ===
-    1
-      ? 'full'
-      : 'sparse'
-
-  return [{ type: 'auto_mode', reminderType }]
-}
-
-/**
- * Returns an auto_mode_exit attachment if we just exited auto mode.
- * This is a one-time notification to tell the model it's no longer in auto mode.
- */
-async function getAutoModeExitAttachment(
-  toolUseContext: ToolUseContext,
-): Promise<Attachment[]> {
-  if (!needsAutoModeExitAttachment()) {
-    return []
-  }
-
-  const appState = toolUseContext.getAppState()
-  // Suppress when auto is still active — covers both mode==='auto' and
-  // plan-with-auto-active (where mode==='plan' but classifier runs).
-  if (
-    appState.toolPermissionContext.mode === 'auto' ||
-    (autoModeStateModule?.isAutoModeActive() ?? false)
-  ) {
-    setNeedsAutoModeExitAttachment(false)
-    return []
-  }
-
-  setNeedsAutoModeExitAttachment(false)
-  return [{ type: 'auto_mode_exit' }]
-}
 
 /**
  * Detects when the local date has changed since the last turn (user coding
@@ -1486,16 +1293,6 @@ export function getDateChangeAttachments(
 
   setLastEmittedDate(currentDate)
 
-  // Assistant mode: flush yesterday's transcript to the per-day file so
-  // the /dream skill (1–5am local) finds it even if no compaction fires
-  // today. Fire-and-forget; writeSessionTranscriptSegment buckets by
-  // message timestamp so a multi-day gap flushes each day correctly.
-  if (feature('KAIROS')) {
-    if (getKairosActive() && messages !== undefined) {
-      sessionTranscriptModule?.flushOnDateChange(messages, currentDate)
-    }
-  }
-
   return [{ type: 'date_change', newDate: currentDate }]
 }
 
@@ -1506,8 +1303,8 @@ export function getUltrathinkEffortAttachment(
   // This helper is also used by speculative paths, which do not call
   // getAttachments(). Keep their behavior aligned with its global opt-out.
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
+    isEnvTruthy(process.env.OPENCLAUDE_DISABLE_ATTACHMENTS) ||
+    isEnvTruthy(process.env.OPENCLAUDE_SIMPLE)
   ) {
     return []
   }
@@ -1515,7 +1312,7 @@ export function getUltrathinkEffortAttachment(
   // Without this, the hidden `ultrathink_effort` attachment would still raise
   // the turn to high effort even when the ULTRATHINK build flag / GrowthBook
   // rollout is disabled.
-  if (!input || !isUltrathinkEnabled() || !hasUltrathinkKeyword(input)) {
+  if (!input || !isUltrathinkKeywordArmed() || !hasUltrathinkKeyword(input)) {
     return []
   }
   if (logActivation) {
@@ -1528,29 +1325,7 @@ export function getUltrathinkEffortAttachment(
 export function getUltracodePermissionAttachment(toolUseContext: ToolUseContext): Attachment[] {
   const effortValue = toolUseContext.getAppState().effortValue
   const envOverride = getEffortEnvOverride()
-  // Mirror resolveAppliedEffort's precedence so the permission tracks the effort
-  // the API actually runs with: a set CLAUDE_CODE_EFFORT_LEVEL wins over app
-  // state, and `null` (auto/unset) clears it. Otherwise `/effort ultracode` with
-  // CLAUDE_CODE_EFFORT_LEVEL=high would still leak ultracode_mode for a turn the
-  // API runs at high.
-  const effectiveEffort =
-    envOverride === null ? undefined : (envOverride ?? effortValue)
-  const isUltracode = effectiveEffort === 'ultracode'
-  if (
-    !isUltracode ||
-    getAPIProvider() !== 'firstParty' ||
-    !isFirstPartyAnthropicBaseUrl() ||
-    // A per-agent providerOverride routes the actual request through a
-    // third-party shim (runAgent.ts sets it; query.ts forwards it to
-    // getAnthropicClient()), so the process-wide first-party check above is not
-    // enough. Suppress the first-party-only ultracode permission reminder
-    // whenever an override is in effect so it cannot leak into routed calls.
-    Boolean(toolUseContext.options.providerOverride) ||
-    !modelSupportsXHighEffort(toolUseContext.options.mainLoopModel)
-  ) {
-    return []
-  }
-  return [{ type: 'ultracode_mode' }]
+  return []
 }
 
 // Exported for compact.ts — the gate must be identical at both call sites.
@@ -1594,8 +1369,14 @@ export function getAgentListingDeltaAttachment(
   messages: Message[] | undefined,
 ): Attachment[] {
   if (!shouldInjectAgentListInMessages()) return []
+  // In Code Mode the REPL tool description owns the agent catalog.
+  // Suppress this attachment whenever REPL is present so the model receives
+  // one catalog rather than duplicate or conflicting listings.
+  if (toolUseContext.options.tools.some(t => toolMatchesName(t, REPL_TOOL_NAME))) {
+    return []
+  }
 
-  // Skip if AgentTool isn't in the pool — the listing would be unactionable.
+  // Skip if AgentTool is not in the pool because the listing would be unactionable.
   if (
     !toolUseContext.options.tools.some(t => toolMatchesName(t, AGENT_TOOL_NAME))
   ) {
@@ -1652,7 +1433,7 @@ export function getAgentListingDeltaAttachment(
       addedLines: added.map(formatAgentLine),
       removedTypes: removed,
       isInitial: announced.size === 0,
-      showConcurrencyNote: getSubscriptionType() !== 'pro',
+      showConcurrencyNote: true,
     },
   ]
 }
@@ -1666,22 +1447,7 @@ export function getMcpInstructionsDeltaAttachment(
 ): Attachment[] {
   if (!isMcpInstructionsDeltaEnabled()) return []
 
-  // The chrome ToolSearch hint is client-authored and ToolSearch-conditional;
-  // actual server `instructions` are unconditional. Decide the chrome part
-  // here, pass it into the pure diff as a synthesized entry.
-  const clientSide: ClientSideInstruction[] = []
-  if (
-    isToolSearchEnabledOptimistic() &&
-    modelSupportsToolReference(model) &&
-    isToolSearchToolAvailable(tools)
-  ) {
-    clientSide.push({
-      serverName: CLAUDE_IN_CHROME_MCP_SERVER_NAME,
-      block: CHROME_TOOL_SEARCH_INSTRUCTIONS,
-    })
-  }
-
-  const delta = getMcpInstructionsDelta(mcpClients, messages ?? [], clientSide)
+  const delta = getMcpInstructionsDelta(mcpClients, messages ?? [], [])
   if (!delta) return []
   return [{ type: 'mcp_instructions_delta', ...delta }]
 }
@@ -2113,6 +1879,10 @@ async function processAtMentionedFiles(
   )
 }
 
+export function isFileMentionsDisabledByEnv(): boolean {
+  return isEnvTruthy(process.env.OPENCLAUDE_DISABLE_FILE_MENTIONS)
+}
+
 async function processAtMentionedFilesWithDependencies(
   input: string,
   toolUseContext: AttachmentFileContext,
@@ -2120,6 +1890,12 @@ async function processAtMentionedFilesWithDependencies(
 ): Promise<Attachment[]> {
   const files = extractAtMentionedFiles(input)
   if (files.length === 0) return []
+
+  // The @-mention text stays in the prompt so the model can Read the path
+  // itself when file mentions are disabled.
+  if (isFileMentionsDisabledByEnv()) {
+    return []
+  }
 
   const appState = toolUseContext.getAppState()
   const results = await mapWithConcurrency(
@@ -2987,20 +2763,6 @@ async function getSkillListingAttachments(
       ? uniqBy([...localCommands, ...mcpSkills], 'name')
       : localCommands
 
-  // When skill search is active, filter to bundled + MCP instead of full
-  // suppression. Resolves the turn-0 gap: main thread gets turn-0 discovery
-  // via getTurnZeroSkillDiscovery (blocking), but subagents use the async
-  // subagent_spawn signal (collected post-tools, visible turn 1). Bundled +
-  // MCP are small and intent-signaled; user/project/plugin skills go through
-  // discovery. feature() first for DCE — the property-access string leaks
-  // otherwise even with ?. on null.
-  if (
-    feature('EXPERIMENTAL_SKILL_SEARCH') &&
-    skillSearchModules?.featureCheck.isSkillSearchEnabled()
-  ) {
-    allCommands = filterToBundledAndMcp(allCommands)
-  }
-
   const agentKey = toolUseContext.agentId ?? ''
   let sent = sentSkillNames.get(agentKey)
   if (!sent) {
@@ -3042,7 +2804,6 @@ async function getSkillListingAttachments(
   // discoverability hints compact; the Skill tool still loads full content.
   const contextWindowTokens = getContextWindowForModel(
     toolUseContext.options.mainLoopModel,
-    getSdkBetas(),
   )
   const content = formatCommandsWithinBudget(
     newSkills,
@@ -3677,18 +3438,6 @@ async function getTodoReminderAttachments(
     return []
   }
 
-  // When SendUserMessage is in the toolkit, it's the primary communication
-  // channel and the model is always told to use it (#20467). TodoWrite
-  // becomes a side channel — nudging the model about it conflicts with the
-  // brief workflow. The tool itself stays available; this only gates the
-  // "you haven't used it in a while" nag.
-  if (
-    BRIEF_TOOL_NAME &&
-    toolUseContext.options.tools.some(t => toolMatchesName(t, BRIEF_TOOL_NAME))
-  ) {
-    return []
-  }
-
   // Skip if no messages provided
   if (!messages || messages.length === 0) {
     return []
@@ -3697,10 +3446,12 @@ async function getTodoReminderAttachments(
   const { turnsSinceLastTodoWrite, turnsSinceLastReminder } =
     getTodoReminderTurnCounts(messages)
 
+  const reminderConfig = getTodoReminderConfig()
+
   // Check if we should show a reminder
   if (
-    turnsSinceLastTodoWrite >= TODO_REMINDER_CONFIG.TURNS_SINCE_WRITE &&
-    turnsSinceLastReminder >= TODO_REMINDER_CONFIG.TURNS_BETWEEN_REMINDERS
+    turnsSinceLastTodoWrite >= reminderConfig.turnsSinceWrite &&
+    turnsSinceLastReminder >= reminderConfig.turnsBetweenReminders
   ) {
     const todoKey = toolUseContext.agentId ?? getSessionId()
     const appState = toolUseContext.getAppState()
@@ -3781,22 +3532,6 @@ async function getTaskReminderAttachments(
     return []
   }
 
-  // Skip for ant users
-  if (process.env.USER_TYPE === 'ant') {
-    return []
-  }
-
-  // When SendUserMessage is in the toolkit, it's the primary communication
-  // channel and the model is always told to use it (#20467). TaskUpdate
-  // becomes a side channel — nudging the model about it conflicts with the
-  // brief workflow. The tool itself stays available; this only gates the nag.
-  if (
-    BRIEF_TOOL_NAME &&
-    toolUseContext.options.tools.some(t => toolMatchesName(t, BRIEF_TOOL_NAME))
-  ) {
-    return []
-  }
-
   // Skip if TaskUpdate tool is not available
   if (
     !toolUseContext.options.tools.some(t =>
@@ -3814,10 +3549,12 @@ async function getTaskReminderAttachments(
   const { turnsSinceLastTaskManagement, turnsSinceLastReminder } =
     getTaskReminderTurnCounts(messages)
 
+  const reminderConfig = getTodoReminderConfig()
+
   // Check if we should show a reminder
   if (
-    turnsSinceLastTaskManagement >= TODO_REMINDER_CONFIG.TURNS_SINCE_WRITE &&
-    turnsSinceLastReminder >= TODO_REMINDER_CONFIG.TURNS_BETWEEN_REMINDERS
+    turnsSinceLastTaskManagement >= reminderConfig.turnsSinceWrite &&
+    turnsSinceLastReminder >= reminderConfig.turnsBetweenReminders
   ) {
     const tasks = await listTasks(getTaskListId())
     return [
@@ -3920,7 +3657,7 @@ async function getAsyncHookResponseAttachments(): Promise<Attachment[]> {
 
 /**
  * Get teammate mailbox attachments for agent swarm communication
- * Teammates are independent Claude Code sessions running in parallel (swarms),
+ * Teammates are independent HuberClaude sessions running in parallel (swarms),
  * not parent-child subagent relationships.
  *
  * This function checks two sources for messages:
@@ -3936,237 +3673,7 @@ async function getTeammateMailboxAttachments(
   if (!isAgentSwarmsEnabled()) {
     return []
   }
-  if (process.env.USER_TYPE !== 'ant') {
-    return []
-  }
-
-  // Get AppState early to check for team lead status
-  const appState = toolUseContext.getAppState()
-
-  // Use agent name from helper (checks AsyncLocalStorage, then dynamicTeamContext)
-  const envAgentName = getAgentName()
-
-  // Get team name (checks AsyncLocalStorage, dynamicTeamContext, then AppState)
-  const teamName = getTeamName(appState.teamContext)
-
-  // Check if we're the team lead (uses shared logic from swarm utils)
-  const teamLeadStatus = isTeamLead(appState.teamContext)
-
-  // Check if viewing a teammate's transcript (for in-process teammates)
-  const viewedTeammate = getViewedTeammateTask(appState)
-
-  // Resolve agent name based on who we're VIEWING:
-  // - If viewing a teammate, use THEIR name (to read from their mailbox)
-  // - Otherwise use env var if set, or leader's name if we're the team lead
-  let agentName = viewedTeammate?.identity.agentName ?? envAgentName
-  if (!agentName && teamLeadStatus && appState.teamContext) {
-    const leadAgentId = appState.teamContext.leadAgentId
-    // Look up the lead's name from agents map (not the UUID)
-    agentName = appState.teamContext.teammates[leadAgentId]?.name || 'team-lead'
-  }
-
-  logForDebugging(
-    `[SwarmMailbox] getTeammateMailboxAttachments called: envAgentName=${envAgentName}, isTeamLead=${teamLeadStatus}, resolved agentName=${agentName}, teamName=${teamName}`,
-  )
-
-  // Only check inbox if running as an agent in a swarm or team lead
-  if (!agentName) {
-    logForDebugging(
-      `[SwarmMailbox] Not checking inbox - not in a swarm or team lead`,
-    )
-    return []
-  }
-
-  logForDebugging(
-    `[SwarmMailbox] Checking inbox for agent="${agentName}" team="${teamName || 'default'}"`,
-  )
-
-  // Check mailbox for unread messages (routes to in-process or file-based)
-  // Filter out structured protocol messages (permission requests/responses, shutdown
-  // messages, etc.) — these must be left unread for useInboxPoller to route to their
-  // proper handlers (workerPermissions queue, sandbox queue, etc.). Without filtering,
-  // attachment generation races with InboxPoller: whichever reads first marks all
-  // messages as read, and if attachments wins, protocol messages get bundled as raw
-  // LLM context text instead of being routed to their UI handlers.
-  const allUnreadMessages = await readUnreadMessages(agentName, teamName)
-  const unreadMessages = allUnreadMessages.filter(
-    m => !isStructuredProtocolMessage(m.text),
-  )
-  logForDebugging(
-    `[MailboxBridge] Found ${allUnreadMessages.length} unread message(s) for "${agentName}" (${allUnreadMessages.length - unreadMessages.length} structured protocol messages filtered out)`,
-  )
-
-  // Also check AppState.inbox for pending messages (queued mid-turn by useInboxPoller)
-  // IMPORTANT: appState.inbox contains messages FROM teammates TO the leader.
-  // Only show these when viewing the leader's transcript (not a teammate's).
-  // When viewing a teammate, their messages come from the file-based mailbox above.
-  // In-process teammates share AppState with the leader — appState.inbox contains
-  // the LEADER's queued messages, not the teammate's. Skip it to prevent leakage
-  // (including self-echo from broadcasts). Teammates receive messages exclusively
-  // through their file-based mailbox + waitForNextPromptOrShutdown.
-  // Note: viewedTeammate was already computed above for agentName resolution
-  const pendingInboxMessages =
-    viewedTeammate || isInProcessTeammate()
-      ? [] // Viewing teammate or running as in-process teammate - don't show leader's inbox
-      : appState.inbox.messages.filter(m => m.status === 'pending')
-  logForDebugging(
-    `[SwarmMailbox] Found ${pendingInboxMessages.length} pending message(s) in AppState.inbox`,
-  )
-
-  // Combine both sources of messages WITH DEDUPLICATION
-  // The same message could exist in both file mailbox and AppState.inbox due to race conditions:
-  // 1. getTeammateMailboxAttachments reads file -> finds message M
-  // 2. InboxPoller reads same file -> queues M in AppState.inbox
-  // 3. getTeammateMailboxAttachments reads AppState -> finds M again
-  // We deduplicate using from+timestamp+text prefix as the key
-  const seen = new Set<string>()
-  let allMessages: Array<{
-    from: string
-    text: string
-    timestamp: string
-    color?: string
-    summary?: string
-  }> = []
-
-  for (const m of [...unreadMessages, ...pendingInboxMessages]) {
-    const key = `${m.from}|${m.timestamp}|${m.text.slice(0, 100)}`
-    if (!seen.has(key)) {
-      seen.add(key)
-      allMessages.push({
-        from: m.from,
-        text: m.text,
-        timestamp: m.timestamp,
-        color: m.color,
-        summary: m.summary,
-      })
-    }
-  }
-
-  // Collapse multiple idle notifications per agent — keep only the latest.
-  // Single pass to parse, then filter without re-parsing.
-  const idleAgentByIndex = new Map<number, string>()
-  const latestIdleByAgent = new Map<string, number>()
-  for (let i = 0; i < allMessages.length; i++) {
-    const idle = isIdleNotification(allMessages[i]!.text)
-    if (idle) {
-      idleAgentByIndex.set(i, idle.from)
-      latestIdleByAgent.set(idle.from, i)
-    }
-  }
-  if (idleAgentByIndex.size > latestIdleByAgent.size) {
-    const beforeCount = allMessages.length
-    allMessages = allMessages.filter((_m, i) => {
-      const agent = idleAgentByIndex.get(i)
-      if (agent === undefined) return true
-      return latestIdleByAgent.get(agent) === i
-    })
-    logForDebugging(
-      `[SwarmMailbox] Collapsed ${beforeCount - allMessages.length} duplicate idle notification(s)`,
-    )
-  }
-
-  if (allMessages.length === 0) {
-    logForDebugging(`[SwarmMailbox] No messages to deliver, returning empty`)
-    return []
-  }
-
-  logForDebugging(
-    `[SwarmMailbox] Returning ${allMessages.length} message(s) as attachment for "${agentName}" (${unreadMessages.length} from file, ${pendingInboxMessages.length} from AppState, after dedup)`,
-  )
-
-  // Build the attachment BEFORE marking messages as processed
-  // This prevents message loss if any operation below fails
-  const attachment: Attachment[] = [
-    {
-      type: 'teammate_mailbox',
-      messages: allMessages,
-    },
-  ]
-
-  // Mark only non-structured mailbox messages as read after attachment is built.
-  // Structured protocol messages stay unread for useInboxPoller to handle.
-  if (unreadMessages.length > 0) {
-    await markMessagesAsReadByPredicate(
-      agentName,
-      m => !isStructuredProtocolMessage(m.text),
-      teamName,
-    )
-    logForDebugging(
-      `[MailboxBridge] marked ${unreadMessages.length} non-structured message(s) as read for agent="${agentName}" team="${teamName || 'default'}"`,
-    )
-  }
-
-  // Process shutdown_approved messages - remove teammates from team file
-  // This mirrors what useInboxPoller does in interactive mode (lines 546-606)
-  // In -p mode, useInboxPoller doesn't run, so we must handle this here
-  if (teamLeadStatus && teamName) {
-    for (const m of allMessages) {
-      const shutdownApproval = isShutdownApproved(m.text)
-      if (shutdownApproval) {
-        const teammateToRemove = shutdownApproval.from
-        logForDebugging(
-          `[SwarmMailbox] Processing shutdown_approved from ${teammateToRemove}`,
-        )
-
-        // Find the teammate ID by name
-        const teammateId = appState.teamContext?.teammates
-          ? Object.entries(appState.teamContext.teammates).find(
-              ([, t]) => t.name === teammateToRemove,
-            )?.[0]
-          : undefined
-
-        if (teammateId) {
-          // Remove from team file
-          removeTeammateFromTeamFile(teamName, {
-            agentId: teammateId,
-            name: teammateToRemove,
-          })
-          logForDebugging(
-            `[SwarmMailbox] Removed ${teammateToRemove} from team file`,
-          )
-
-          // Unassign tasks owned by this teammate
-          await unassignTeammateTasks(
-            teamName,
-            teammateId,
-            teammateToRemove,
-            'shutdown',
-          )
-
-          // Remove from teamContext in AppState
-          toolUseContext.setAppState(prev => {
-            if (!prev.teamContext?.teammates) return prev
-            if (!(teammateId in prev.teamContext.teammates)) return prev
-            const { [teammateId]: _, ...remainingTeammates } =
-              prev.teamContext.teammates
-            return {
-              ...prev,
-              teamContext: {
-                ...prev.teamContext,
-                teammates: remainingTeammates,
-              },
-            }
-          })
-        }
-      }
-    }
-  }
-
-  // Mark AppState inbox messages as processed LAST, after attachment is built
-  // This ensures messages aren't lost if earlier operations fail
-  if (pendingInboxMessages.length > 0) {
-    const pendingIds = new Set(pendingInboxMessages.map(m => m.id))
-    toolUseContext.setAppState(prev => ({
-      ...prev,
-      inbox: {
-        messages: prev.inbox.messages.map(m =>
-          pendingIds.has(m.id) ? { ...m, status: 'processed' as const } : m,
-        ),
-      },
-    }))
-  }
-
-  return attachment
+  return []
 }
 
 /**
@@ -4209,7 +3716,7 @@ function getTokenUsageAttachment(
   messages: Message[],
   model: string,
 ): Attachment[] {
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT)) {
+  if (!isEnvTruthy(process.env.OPENCLAUDE_ENABLE_TOKEN_USAGE_ATTACHMENT)) {
     return []
   }
 
@@ -4296,52 +3803,18 @@ async function getVerifyPlanReminderAttachment(
   messages: Message[] | undefined,
   toolUseContext: ToolUseContext,
 ): Promise<Attachment[]> {
-  if (
-    process.env.USER_TYPE !== 'ant' ||
-    !isEnvTruthy(process.env.CLAUDE_CODE_VERIFY_PLAN)
-  ) {
-    return []
-  }
-
-  const appState = toolUseContext.getAppState()
-  const pending = appState.pendingPlanVerification
-
-  // Only remind if plan exists and verification not started or completed
-  if (
-    !pending ||
-    pending.verificationStarted ||
-    pending.verificationCompleted
-  ) {
-    return []
-  }
-
-  // Only remind every N turns
-  if (messages && messages.length > 0) {
-    const turnCount = getVerifyPlanReminderTurnCount(messages)
-    if (
-      turnCount === 0 ||
-      turnCount % VERIFY_PLAN_REMINDER_CONFIG.TURNS_BETWEEN_REMINDERS !== 0
-    ) {
-      return []
-    }
-  }
-
-  return [{ type: 'verify_plan_reminder' }]
+  return []
 }
 
 export function getCompactionReminderAttachment(
   messages: Message[],
   model: string,
 ): Attachment[] {
-  if (!getFeatureValue_CACHED_MAY_BE_STALE('tengu_marble_fox', false)) {
-    return []
-  }
-
   if (!isAutoCompactEnabled()) {
     return []
   }
 
-  const contextWindow = getContextWindowForModel(model, getSdkBetas())
+  const contextWindow = getContextWindowForModel(model)
   if (contextWindow < 1_000_000) {
     return []
   }
@@ -4350,6 +3823,23 @@ export function getCompactionReminderAttachment(
   const usedTokens = tokenCountWithEstimation(messages)
   if (usedTokens < effectiveWindow * 0.25) {
     return []
+  }
+
+  // The tool loop calls getAttachments on every round with the growing message
+  // list, so without this the reminder repeats every round above the threshold.
+  // One reminder per compaction cycle: a prior one in the transcript suppresses
+  // it, and a compact boundary resets the cycle (same reset as the snip nudge).
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message?.type === 'system' && message.subtype === 'compact_boundary') {
+      break
+    }
+    if (
+      message?.type === 'attachment' &&
+      message.attachment.type === 'compaction_reminder'
+    ) {
+      return []
+    }
   }
 
   return [{ type: 'compaction_reminder' }]

@@ -3,7 +3,6 @@ import { homedir } from 'os';
 import React from 'react';
 import { logEvent } from 'src/services/analytics/index.js';
 import { setSessionTrustAccepted } from '../../bootstrap/state.js';
-import type { Command } from '../../commands.js';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { Box, Link, Text } from '../../ink.js';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
@@ -15,11 +14,7 @@ import { getFsImplementation } from '../../utils/fsOperations.js';
 import { gracefulShutdownSync } from '../../utils/gracefulShutdown.js';
 import { Select } from '../CustomSelect/index.js';
 import { PermissionDialog } from '../permissions/PermissionDialog.js';
-import { getApiKeyHelperSources, getAwsCommandsSources, getBashPermissionSources, getDangerousEnvVarsSources, getGcpCommandsSources, getHooksSources, getOtelHeadersHelperSources } from './utils.js';
-type Props = {
-  onDone(): void;
-  commands?: Command[];
-};
+import { getApiKeyHelperSources, getBashPermissionSources, getDangerousEnvVarsSources, getHooksSources, getOtelHeadersHelperSources } from './utils.js';
 export function TrustDialog(t0) {
   const $ = _c(33);
   const {
@@ -70,24 +65,6 @@ export function TrustDialog(t0) {
   }
   const apiKeyHelperSources = t5;
   const hasApiKeyHelper = apiKeyHelperSources.length > 0;
-  let t6;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t6 = getAwsCommandsSources();
-    $[5] = t6;
-  } else {
-    t6 = $[5];
-  }
-  const awsCommandsSources = t6;
-  const hasAwsCommands = awsCommandsSources.length > 0;
-  let t7;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t7 = getGcpCommandsSources();
-    $[6] = t7;
-  } else {
-    t7 = $[6];
-  }
-  const gcpCommandsSources = t7;
-  const hasGcpCommands = gcpCommandsSources.length > 0;
   let t8;
   if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
     t8 = getOtelHeadersHelperSources();
@@ -137,13 +114,13 @@ export function TrustDialog(t0) {
         hasHooks,
         hasBashExecution: hasAnyBashExecution,
         hasApiKeyHelper,
-        hasAwsCommands,
-        hasGcpCommands,
+       
+       
         hasOtelHeadersHelper,
         hasDangerousEnvVars
       });
     };
-    t13 = [hasMcpServers, hasHooks, hasAnyBashExecution, hasApiKeyHelper, hasAwsCommands, hasGcpCommands, hasOtelHeadersHelper, hasDangerousEnvVars];
+    t13 = [hasMcpServers, hasHooks, hasAnyBashExecution, hasApiKeyHelper, hasOtelHeadersHelper, hasDangerousEnvVars];
     $[13] = hasAnyBashExecution;
     $[14] = t12;
     $[15] = t13;
@@ -166,8 +143,8 @@ export function TrustDialog(t0) {
         hasHooks,
         hasBashExecution: hasAnyBashExecution,
         hasApiKeyHelper,
-        hasAwsCommands,
-        hasGcpCommands,
+       
+       
         hasOtelHeadersHelper,
         hasDangerousEnvVars
       });
@@ -206,7 +183,7 @@ export function TrustDialog(t0) {
   if ($[20] === Symbol.for("react.memo_cache_sentinel")) {
     t16 = <Text bold={true}>{getFsImplementation().cwd()}</Text>;
     t17 = <Text>Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what{"'"}s in this folder first.</Text>;
-    t18 = <Text>OpenClaude{"'"}ll be able to read, edit, and execute files here.</Text>;
+    t18 = <Text>HuberClaude{"'"}ll be able to read, edit, and execute files here.</Text>;
     $[20] = t16;
     $[21] = t17;
     $[22] = t18;
@@ -217,7 +194,7 @@ export function TrustDialog(t0) {
   }
   let t19;
   if ($[23] === Symbol.for("react.memo_cache_sentinel")) {
-    t19 = <Text dimColor={true}><Link url="https://code.claude.com/docs/en/security">Security guide</Link></Text>;
+    t19 = <Text dimColor={true}><Link url="https://github.com/Leandrodasilvahuber/huberclaude">Security guide</Link></Text>;
     $[23] = t19;
   } else {
     t19 = $[23];
@@ -254,7 +231,7 @@ export function TrustDialog(t0) {
   }
   let t23;
   if ($[30] !== t21 || $[31] !== t22) {
-    t23 = <PermissionDialog color="warning" titleColor="warning" title="Accessing workspace:"><Box flexDirection="column" gap={1} paddingTop={1}>{t16}{t17}{t18}{t19}{t21}{t22}</Box></PermissionDialog>;
+    t23 = <PermissionDialog color="warning" titleColor="warning" title="Accessing workspace:" hideTopBorder><Box flexDirection="column" gap={1} paddingTop={1}>{t16}{t17}{t18}{t19}{t21}{t22}</Box></PermissionDialog>;
     $[30] = t21;
     $[31] = t22;
     $[32] = t23;

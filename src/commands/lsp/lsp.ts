@@ -455,8 +455,6 @@ function renderMarketplaceSetupMessage(
       return 'Anthropic marketplace is unavailable because policy blocks it.'
     case 'git_unavailable':
       return 'Anthropic marketplace is unavailable because git is not available.'
-    case 'gcs_unavailable':
-      return 'Anthropic marketplace download is temporarily unavailable; it will retry later.'
     case 'already_attempted':
       return 'Anthropic marketplace setup was already attempted and is waiting before retrying.'
     case 'unknown':

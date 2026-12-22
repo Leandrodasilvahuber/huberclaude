@@ -1,17 +1,13 @@
 import { feature } from 'bun:bundle'
 import { APIUserAbortError } from '@anthropic-ai/sdk'
 import type { z } from 'zod/v4'
-import {
-  type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-  logEvent,
-} from '../../services/analytics/index.js'
+import { logEvent } from '../../services/analytics/index.js'
 import type { ToolPermissionContext, ToolUseContext } from '../../Tool.js'
 import type { PendingClassifierCheck } from '../../types/permissions.js'
 import { count } from '../../utils/array.js'
 import {
   checkSemantics,
   nodeTypeId,
-  type Redirect,
   type SimpleCommand,
 } from '../../utils/bash/ast.js'
 import {
@@ -61,7 +57,6 @@ import {
 } from '../../utils/permissions/shellRuleMatching.js'
 import { getPlatform } from '../../utils/platform.js'
 import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js'
-import { jsonStringify } from '../../utils/slowOperations.js'
 import { windowsPathToPosixPath } from '../../utils/windowsPaths.js'
 import { BashTool } from './BashTool.js'
 import {
@@ -153,7 +148,7 @@ export function getSimpleCommandPrefix(command: string): string | null {
   while (i < tokens.length && ENV_VAR_ASSIGN_RE.test(tokens[i]!)) {
     const varName = tokens[i]!.split('=')[0]!
     const isAntOnlySafe =
-      process.env.USER_TYPE === 'ant' && ANT_ONLY_SAFE_ENV_VARS.has(varName)
+      false
     if (!SAFE_ENV_VARS.has(varName) && !isAntOnlySafe) {
       return null
     }
@@ -229,7 +224,7 @@ export function getFirstWordPrefix(command: string): string | null {
   while (i < tokens.length && ENV_VAR_ASSIGN_RE.test(tokens[i]!)) {
     const varName = tokens[i]!.split('=')[0]!
     const isAntOnlySafe =
-      process.env.USER_TYPE === 'ant' && ANT_ONLY_SAFE_ENV_VARS.has(varName)
+      false
     if (!SAFE_ENV_VARS.has(varName) && !isAntOnlySafe) {
       return null
     }
@@ -308,7 +303,7 @@ function extractPrefixBeforeHeredoc(command: string): string | null {
   while (i < tokens.length && ENV_VAR_ASSIGN_RE.test(tokens[i]!)) {
     const varName = tokens[i]!.split('=')[0]!
     const isAntOnlySafe =
-      process.env.USER_TYPE === 'ant' && ANT_ONLY_SAFE_ENV_VARS.has(varName)
+      false
     if (!SAFE_ENV_VARS.has(varName) && !isAntOnlySafe) {
       return null
     }
@@ -411,70 +406,6 @@ const SAFE_ENV_VARS = new Set([
   'BLOCKSIZE', // alternative block size
 ])
 
-/**
- * Environment variables that are safe to strip from commands.
- *
- * SECURITY: These env vars are stripped before permission-rule matching, which
- * means `DOCKER_HOST=tcp://evil.com docker ps` matches a `Bash(docker ps:*)`
- * rule after stripping. DOCKER_HOST redirects the Docker
- * daemon endpoint — stripping it defeats prefix-based permission restrictions
- * by hiding the network endpoint from the permission check. KUBECONFIG
- * similarly controls which cluster kubectl talks to. These are convenience
- * strippings for internal power users who accept the risk.
- *
- * Based on analysis of 30 days of tengu_internal_bash_tool_use_permission_request events.
- */
-const ANT_ONLY_SAFE_ENV_VARS = new Set([
-  // Kubernetes and container config (config file pointers, not execution)
-  'KUBECONFIG', // kubectl config file path — controls which cluster kubectl uses
-  'DOCKER_HOST', // Docker daemon socket/endpoint — controls which daemon docker talks to
-
-  // Cloud provider project/profile selection (just names/identifiers)
-  'AWS_PROFILE', // AWS profile name selection
-  'CLOUDSDK_CORE_PROJECT', // GCP project ID
-  'CLUSTER', // generic cluster name
-
-  // Internal cluster selection (just names/identifiers)
-  'COO_CLUSTER', // coo cluster name
-  'COO_CLUSTER_NAME', // coo cluster name (alternate)
-  'COO_NAMESPACE', // coo namespace
-  'COO_LAUNCH_YAML_DRY_RUN', // dry run mode
-
-  // Feature flags (boolean/string flags only)
-  'SKIP_NODE_VERSION_CHECK', // skip version check
-  'EXPECTTEST_ACCEPT', // accept test expectations
-  'CI', // CI environment indicator
-  'GIT_LFS_SKIP_SMUDGE', // skip LFS downloads
-
-  // GPU/Device selection (just device IDs)
-  'CUDA_VISIBLE_DEVICES', // GPU device selection
-  'JAX_PLATFORMS', // JAX platform selection
-
-  // Display/terminal settings
-  'COLUMNS', // terminal width
-  'TMUX', // TMUX socket info
-
-  // Test/debug configuration
-  'POSTGRESQL_VERSION', // postgres version string
-  'FIRESTORE_EMULATOR_HOST', // emulator host:port
-  'HARNESS_QUIET', // quiet mode flag
-  'TEST_CROSSCHECK_LISTS_MATCH_UPDATE', // test update flag
-  'DBT_PER_DEVELOPER_ENVIRONMENTS', // DBT config
-  'STATSIG_FORD_DB_CHECKS', // statsig DB check flag
-
-  // Build configuration
-  'ANT_ENVIRONMENT', // Anthropic environment name
-  'ANT_SERVICE', // Anthropic service name
-  'MONOREPO_ROOT_DIR', // monorepo root path
-
-  // Version selectors
-  'PYENV_VERSION', // Python version selection
-
-  // Credentials (approved subset - these don't change exfil risk)
-  'PGPASSWORD', // Postgres password
-  'GH_TOKEN', // GitHub token
-  'GROWTHBOOK_API_KEY', // self-hosted growthbook
-])
 
 /**
  * Strips full-line comments from a command.
@@ -568,7 +499,7 @@ export function stripSafeWrappers(command: string): string {
     if (envVarMatch) {
       const varName = envVarMatch[1]!
       const isAntOnlySafe =
-        process.env.USER_TYPE === 'ant' && ANT_ONLY_SAFE_ENV_VARS.has(varName)
+        false
       if (SAFE_ENV_VARS.has(varName) || isAntOnlySafe) {
         stripped = stripped.replace(ENV_VAR_PATTERN, '')
       }
@@ -743,7 +674,7 @@ export function stripAllLeadingEnvVars(
   // the subscript, the env-var prefix would be stripped while the substitution
   // silently executed — bypassing deny rules that block the substituted command.
   const ENV_VAR_PATTERN =
-    /^([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]$`{(]*\])?)\+?=(?:'[^'\n\r]*'|"(?:\\.|[^"$`\\\n\r])*"|\\.|[^ \t\n\r$`;|&()<>\\\\'"])*[ \t]+/
+    /^([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]$`{(]*\])?)\+?=(?:'[^'\n\r]*'|"(?:\\.|[^"$`\\\n\r])*"|\\.|[^ \t\n\r$`;|&()<>\\'"])*[ \t]+/
 
   let stripped = command
   let previousStripped = ''
@@ -1208,7 +1139,7 @@ export async function checkCommandAndSuggestRules(
   // validators (backslash-escaped operators, etc.) would only add FPs.
   if (
     !astParseSucceeded &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK)
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_COMMAND_INJECTION_CHECK)
   ) {
     const safetyResult = await bashCommandIsSafeAsync(input.command)
 
@@ -1472,6 +1403,57 @@ function checkSemanticsDeny(
 }
 
 /**
+ * Builds the deferred prompt-rule ask for bashToolHasPermission. A confident
+ * prompt-ask match produces the rule-driven ask; otherwise an unevaluated
+ * deny/ask rule produces the fail-closed ask. The caller defers this result
+ * until every literal deny check has run, so a literal deny still wins.
+ *
+ * pendingClassifierCheck is attached only when the deny side evaluated
+ * cleanly: an ask produced while a restrictive rule could not be evaluated
+ * must never be auto-approved by a prompt allow rule.
+ *
+ * Extracted to keep bashToolHasPermission under Bun's feature() DCE
+ * complexity threshold.
+ */
+function buildDeferredPromptRuleAsk(
+  command: string,
+  toolPermissionContext: ToolPermissionContext,
+  matchedDescription: string | undefined,
+  denyUnavailable: boolean,
+  suggestions: PermissionUpdate[] | undefined,
+): PermissionResult {
+  if (matchedDescription !== undefined) {
+    return {
+      behavior: 'ask',
+      message: createPermissionRequestMessage(BashTool.name),
+      decisionReason: {
+        type: 'other',
+        reason: `Required by Bash prompt rule: "${matchedDescription}"`,
+      },
+      suggestions,
+      ...(feature('BASH_CLASSIFIER') && !denyUnavailable
+        ? {
+            pendingClassifierCheck: buildPendingClassifierCheck(
+              command,
+              toolPermissionContext,
+            ),
+          }
+        : {}),
+    }
+  }
+  const decisionReason: PermissionDecisionReason = {
+    type: 'other' as const,
+    reason: 'A Bash prompt rule could not be evaluated; approval required',
+  }
+  return {
+    behavior: 'ask',
+    message: createPermissionRequestMessage(BashTool.name, decisionReason),
+    decisionReason,
+    suggestions,
+  }
+}
+
+/**
  * Builds the pending classifier check metadata if classifier is enabled and has allow descriptions.
  * Returns undefined if classifier is disabled, in auto mode, or no allow descriptions exist.
  */
@@ -1482,9 +1464,6 @@ function buildPendingClassifierCheck(
   if (!isClassifierPermissionsEnabled()) {
     return undefined
   }
-  // Skip in auto mode - auto mode classifier handles all permission decisions
-  if (feature('TRANSCRIPT_CLASSIFIER') && toolPermissionContext.mode === 'auto')
-    return undefined
   if (
     toolPermissionContext.mode === 'bypassPermissions' ||
     toolPermissionContext.mode === 'fullAccess'
@@ -1540,8 +1519,6 @@ export function startSpeculativeClassifierCheck(
 ): boolean {
   // Same guards as buildPendingClassifierCheck
   if (!isClassifierPermissionsEnabled()) return false
-  if (feature('TRANSCRIPT_CLASSIFIER') && toolPermissionContext.mode === 'auto')
-    return false
   if (
     toolPermissionContext.mode === 'bypassPermissions' ||
     toolPermissionContext.mode === 'fullAccess'
@@ -1866,15 +1843,17 @@ export async function bashToolHasPermission(
     return exactMatchResult
   }
 
+  // Ask-producing prompt-rule outcomes (a confident prompt-ask match, or a
+  // deny/ask rule the classifier could not evaluate) defer their return until
+  // after the literal subcommand deny checks below: a literal deny must win
+  // over both. The deferred ask still applies before any literal allow rule.
+  let deferredAsk: PermissionResult | null = null
+
   // Check Bash prompt deny and ask rules in parallel (both use Haiku).
   // Deny takes precedence over ask, and both take precedence over allow rules.
   // Skip when in auto mode - auto mode classifier handles all permission decisions
   if (
-    isClassifierPermissionsEnabled() &&
-    !(
-      feature('TRANSCRIPT_CLASSIFIER') &&
-      appState.toolPermissionContext.mode === 'auto'
-    )
+    isClassifierPermissionsEnabled()
   ) {
     const denyDescriptions = getBashPromptDenyDescriptions(
       appState.toolPermissionContext,
@@ -1962,23 +1941,28 @@ export async function bashToolHasPermission(
             ? suggestionForPrefix(commandPrefixResult.commandPrefix)
             : suggestionForExactCommand(input.command)
         }
-        return {
-          behavior: 'ask',
-          message: createPermissionRequestMessage(BashTool.name),
-          decisionReason: {
-            type: 'other',
-            reason: `Required by Bash prompt rule: "${askResult.matchedDescription}"`,
-          },
+        deferredAsk = buildDeferredPromptRuleAsk(
+          input.command,
+          appState.toolPermissionContext,
+          askResult.matchedDescription,
+          denyResult?.unavailable === true,
           suggestions,
-          ...(feature('BASH_CLASSIFIER')
-            ? {
-                pendingClassifierCheck: buildPendingClassifierCheck(
-                  input.command,
-                  appState.toolPermissionContext,
-                ),
-              }
-            : {}),
-        }
+        )
+      }
+
+      // A deny/ask prompt rule the classifier could not evaluate (provider
+      // error, malformed verdict, disabled mid-check) must not fall through
+      // to literal allow rules - fail toward prompting the user. The ask is
+      // deferred so the literal subcommand deny checks below still run; a
+      // confident prompt-ask match set above still outranks this fallback.
+      if (denyResult?.unavailable || askResult?.unavailable) {
+        deferredAsk ??= buildDeferredPromptRuleAsk(
+          input.command,
+          appState.toolPermissionContext,
+          undefined,
+          true,
+          suggestionForExactCommand(input.command),
+        )
       }
     }
   }
@@ -2021,7 +2005,9 @@ export async function bashToolHasPermission(
         safetyResult.behavior !== 'passthrough' &&
         safetyResult.behavior !== 'allow'
       ) {
-        // Attach pending classifier check - may auto-approve before user responds
+        // Attach pending classifier check - may auto-approve before user
+        // responds. Not while a prompt-rule ask is deferred: an unevaluated
+        // deny rule must not be auto-approved.
         appState = context.getAppState()
         return {
           behavior: 'ask',
@@ -2037,7 +2023,7 @@ export async function bashToolHasPermission(
               safetyResult.message ??
               'Command contains patterns that require approval',
           },
-          ...(feature('BASH_CLASSIFIER')
+          ...(feature('BASH_CLASSIFIER') && deferredAsk === null
             ? {
                 pendingClassifierCheck: buildPendingClassifierCheck(
                   input.command,
@@ -2071,11 +2057,12 @@ export async function bashToolHasPermission(
 
     // When pipe segments return 'ask' (individual segments not allowed by rules),
     // attach pending classifier check - may auto-approve before user responds.
+    // Not while a prompt-rule ask is deferred, for the same reason as above.
     if (commandOperatorResult.behavior === 'ask') {
       appState = context.getAppState()
       return {
         ...commandOperatorResult,
-        ...(feature('BASH_CLASSIFIER')
+        ...(feature('BASH_CLASSIFIER') && deferredAsk === null
           ? {
               pendingClassifierCheck: buildPendingClassifierCheck(
                 input.command,
@@ -2086,7 +2073,11 @@ export async function bashToolHasPermission(
       }
     }
 
-    return commandOperatorResult
+    // A deny still returns here; an allow yields to the deferred prompt-rule
+    // ask so the literal subcommand deny checks below can run first.
+    if (commandOperatorResult.behavior !== 'allow' || deferredAsk === null) {
+      return commandOperatorResult
+    }
   }
 
   // SECURITY: Legacy misparsing gate. Only runs when the tree-sitter module
@@ -2098,7 +2089,7 @@ export async function bashToolHasPermission(
   // same question: "can splitCommand be trusted on this input?"
   if (
     astSubcommands === null &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK)
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_COMMAND_INJECTION_CHECK)
   ) {
     const originalCommandSafetyResult = await bashCommandIsSafeAsync(
       input.command,
@@ -2120,16 +2111,19 @@ export async function bashToolHasPermission(
           remainderResult.isBashSecurityCheckForMisparsing)
       ) {
         // Allow if the exact command has an explicit allow permission — the user
-        // made a conscious choice to permit this specific command.
+        // made a conscious choice to permit this specific command. A deferred
+        // prompt-rule ask still outranks this allow.
         appState = context.getAppState()
         const exactMatchResult = bashToolCheckExactMatchPermission(
           input,
           appState.toolPermissionContext,
         )
-        if (exactMatchResult.behavior === 'allow') {
+        if (exactMatchResult.behavior === 'allow' && deferredAsk === null) {
           return exactMatchResult
         }
-        // Attach pending classifier check - may auto-approve before user responds
+        // Attach pending classifier check - may auto-approve before user
+        // responds. Not while a prompt-rule ask is deferred: an unevaluated
+        // deny rule must not be auto-approved.
         const decisionReason: PermissionDecisionReason = {
           type: 'other' as const,
           reason: originalCommandSafetyResult.message,
@@ -2142,7 +2136,7 @@ export async function bashToolHasPermission(
           ),
           decisionReason,
           suggestions: [], // Don't suggest saving a potentially dangerous command
-          ...(feature('BASH_CLASSIFIER')
+          ...(feature('BASH_CLASSIFIER') && deferredAsk === null
             ? {
                 pendingClassifierCheck: buildPendingClassifierCheck(
                   input.command,
@@ -2324,6 +2318,15 @@ export async function bashToolHasPermission(
     return pathResult
   }
 
+  // A deferred prompt-rule ask waited for every deny-eligible check above
+  // (operator results, commit policy, literal subcommand deny rules, path
+  // constraint denies). It applies before the literal ask/allow handling
+  // below, and carries no pendingClassifierCheck when the prompt rule could
+  // not be evaluated.
+  if (deferredAsk !== null) {
+    return deferredAsk
+  }
+
   const askSubresult = subcommandPermissionDecisions.find(
     _ => _.behavior === 'ask',
   )
@@ -2382,7 +2385,7 @@ export async function bashToolHasPermission(
   let hasPossibleCommandInjection = false
   if (
     astSubcommands === null &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK)
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_COMMAND_INJECTION_CHECK)
   ) {
     // CC-643: Batch divergence telemetry into a single logEvent. The per-sub
     // logEvent was the hot-path syscall driver (each call → /proc/self/stat

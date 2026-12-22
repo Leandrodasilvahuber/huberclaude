@@ -22,7 +22,6 @@ export async function fetchWithProxyRetry(
   input: string | URL | Request,
   init?: RequestInit,
   options?: {
-    forAnthropicAPI?: boolean
     maxAttempts?: number
     fetcher?: ProxyRetryFetcher
   },
@@ -36,9 +35,7 @@ export async function fetchWithProxyRetry(
     try {
       const response = await fetcher(input, {
         ...init,
-        ...getProxyFetchOptions({
-          forAnthropicAPI: options?.forAnthropicAPI,
-        }),
+        ...getProxyFetchOptions(),
       })
       if (signal?.aborted) {
         void response.body?.cancel().catch(() => {})

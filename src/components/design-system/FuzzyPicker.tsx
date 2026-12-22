@@ -18,6 +18,7 @@ type PickerAction<T> = {
 };
 type Props<T> = {
   title: string;
+  hidePaneBorder?: boolean;
   placeholder?: string;
   initialQuery?: string;
   items: readonly T[];
@@ -72,6 +73,7 @@ const CHROME_ROWS = 10;
 const MIN_VISIBLE = 2;
 export function FuzzyPicker<T>({
   title,
+  hidePaneBorder = false,
   placeholder = 'Type to search…',
   initialQuery,
   items,
@@ -202,7 +204,7 @@ export function FuzzyPicker<T>({
         {preview}
       </Box>;
   const inputAbove = direction !== 'up';
-  return <Pane color="permission">
+  return <Pane color="permission" hideBorder={hidePaneBorder}>
       <Box flexDirection="column" gap={1} tabIndex={0} autoFocus onKeyDown={handleKeyDown}>
         <Text bold color="permission">
           {title}
@@ -223,13 +225,6 @@ export function FuzzyPicker<T>({
       </Box>
     </Pane>;
 }
-type ListProps<T> = Pick<Props<T>, 'visibleCount' | 'direction' | 'getKey' | 'renderItem'> & {
-  visible: readonly T[];
-  windowStart: number;
-  total: number;
-  focusedIndex: number;
-  emptyText: string;
-};
 function List(t0) {
   const $ = _c(27);
   const {

@@ -12,7 +12,6 @@ import figures from 'figures';
 import * as React from 'react';
 import { PRODUCT_DISPLAY_NAME } from '../../constants/product.js';
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js';
-import type { HookEventMetadata } from 'src/utils/hooks/hooksConfigManager.js';
 import { Box, Link, Text } from '../../ink.js';
 import { getDisplayPath } from '../../utils/file.js';
 import {
@@ -22,14 +21,6 @@ import {
 import { plural } from '../../utils/stringUtils.js';
 import { Select } from '../CustomSelect/select.js';
 import { Dialog } from '../design-system/Dialog.js';
-type Props = {
-  hookEventMetadata: Record<HookEvent, HookEventMetadata>;
-  hooksByEvent: Partial<Record<HookEvent, number>>;
-  totalHooksCount: number;
-  restrictedByPolicy: boolean;
-  onSelectEvent: (event: HookEvent) => void;
-  onCancel: () => void;
-};
 function getBlockedHooksSettingsDisplayText(): string {
   const userSettingsPath = getSettingsFilePathForSource('userSettings');
   const userSettingsDisplayPath = userSettingsPath ? getDisplayPath(userSettingsPath) : 'settings.json';
@@ -64,7 +55,7 @@ export function SelectEventMode(t0) {
   }
   let t3;
   if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = <Box flexDirection="column"><Text dimColor={true}>{figures.info} This menu is read-only. To add or modify hooks, edit settings.json directly or ask {PRODUCT_DISPLAY_NAME}.{" "}<Link url="https://code.claude.com/docs/en/hooks">Learn more</Link></Text></Box>;
+    t3 = <Box flexDirection="column"><Text dimColor={true}>{figures.info} This menu is read-only. To add or modify hooks, edit settings.json directly or ask {PRODUCT_DISPLAY_NAME}.{" "}<Link url="https://github.com/Leandrodasilvahuber/huberclaude">Learn more</Link></Text></Box>;
     $[4] = t3;
   } else {
     t3 = $[4];

@@ -172,7 +172,6 @@ export const getRepoMapContext = memoize(
     const runtimeEnabled = isEnvTruthy(process.env.REPO_MAP)
     if (!feature('REPO_MAP') && !runtimeEnabled) return null
     if (isBareMode()) return null
-    if (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) return null
 
     try {
       const startTime = Date.now()
@@ -225,7 +224,6 @@ export const getSystemContext = memoize(
     logForDiagnosticsNoPII('info', 'system_context_started')
 
     const gitStatusPromise =
-      isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) ||
       !shouldIncludeGitInstructions()
         ? Promise.resolve(null)
         : getGitStatus()
@@ -235,26 +233,17 @@ export const getSystemContext = memoize(
       getRepoMapContext(),
     ])
 
-    // Include system prompt injection if set (for cache breaking, internal-only)
-    const injection = feature('BREAK_CACHE_COMMAND')
-      ? getSystemPromptInjection()
-      : null
 
     logForDiagnosticsNoPII('info', 'system_context_completed', {
       duration_ms: Date.now() - startTime,
       has_git_status: gitStatus !== null,
       has_repo_map: repoMap !== null,
-      has_injection: injection !== null,
+      has_injection: false,
     })
 
     return {
       ...(gitStatus && { gitStatus }),
       ...(repoMap && { repoMap }),
-      ...(feature('BREAK_CACHE_COMMAND') && injection
-        ? {
-            cacheBreaker: `[CACHE_BREAKER: ${injection}]`,
-          }
-        : {}),
     }
   },
 )
@@ -269,17 +258,17 @@ export const getUserContext = memoize(
     const startTime = Date.now()
     logForDiagnosticsNoPII('info', 'user_context_started')
 
-    // CLAUDE_CODE_DISABLE_CLAUDE_MDS: hard off, always.
+    // OPENCLAUDE_DISABLE_CLAUDE_MDS: hard off, always.
     // --bare: skip auto-discovery (cwd walk), BUT honor explicit --add-dir.
     // --bare means "skip what I didn't ask for", not "ignore what I asked for".
     const shouldDisableClaudeMd =
-      isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS) ||
+      isEnvTruthy(process.env.OPENCLAUDE_DISABLE_CLAUDE_MDS) ||
       (isBareMode() && getAdditionalDirectoriesForClaudeMd().length === 0)
     // Await the async I/O (readFile/readdir directory walk) so the event
     // loop yields naturally at the first fs.readFile.
     const claudeMd = shouldDisableClaudeMd
       ? null
-      : getClaudeMds(filterInjectedMemoryFiles(await getMemoryFiles()))
+      : await getClaudeMds(filterInjectedMemoryFiles(await getMemoryFiles()))
     // Cache for the auto-mode classifier (yoloClassifier.ts reads this
     // instead of importing claudemd.ts directly, which would create a
     // cycle through permissions/filesystem → permissions → yoloClassifier).

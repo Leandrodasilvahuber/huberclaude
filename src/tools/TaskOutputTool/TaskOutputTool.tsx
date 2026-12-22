@@ -11,7 +11,6 @@ import type { Tool } from '../../Tool.js';
 import { buildTool, type ToolDef } from '../../Tool.js';
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js';
 import type { LocalShellTaskState } from '../../tasks/LocalShellTask/guards.js';
-import type { RemoteAgentTaskState } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js';
 import type { TaskState } from '../../tasks/types.js';
 import { AbortError } from '../../utils/errors.js';
 import { lazySchema } from '../../utils/lazySchema.js';
@@ -24,7 +23,6 @@ import { countCharInString } from '../../utils/stringUtils.js';
 import { getTaskOutput } from '../../utils/task/diskOutput.js';
 import { updateTaskState } from '../../utils/task/framework.js';
 import { formatTaskOutput } from '../../utils/task/outputFormatting.js';
-import type { ThemeName } from '../../utils/theme.js';
 import { AgentPromptDisplay, AgentResponseDisplay } from '../AgentTool/UI.js';
 import BashToolResultMessage from '../BashTool/BashToolResultMessage.js';
 import { TASK_OUTPUT_TOOL_NAME } from './constants.js';
@@ -104,13 +102,6 @@ async function getTaskOutputData(task: TaskState): Promise<TaskOutput> {
       result: cleanResult || output,
       output: cleanResult || output,
       error: agentTask.error
-    };
-  }
-  if (task.type === 'remote_agent') {
-    const remoteTask = task as RemoteAgentTaskState;
-    return {
-      ...baseOutput,
-      prompt: remoteTask.command
     };
   }
   return baseOutput;

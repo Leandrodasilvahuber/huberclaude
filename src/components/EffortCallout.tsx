@@ -1,21 +1,13 @@
 import { c as _c } from "react-compiler-runtime";
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Box, Text } from '../ink.js';
-import { isMaxSubscriber, isProSubscriber, isTeamSubscriber } from '../utils/auth.js';
 import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js';
-import type { EffortLevel } from '../utils/effort.js';
 import { convertEffortValueToLevel, getDefaultEffortForModel, getOpusDefaultEffortConfig, toPersistableEffort } from '../utils/effort.js';
 import { parseUserSpecifiedModel } from '../utils/model/model.js';
 import { updateSettingsForSource } from '../utils/settings/settings.js';
-import type { OptionWithDescription } from './CustomSelect/select.js';
 import { Select } from './CustomSelect/select.js';
 import { effortLevelToSymbol } from './EffortIndicator.js';
 import { PermissionDialog } from './permissions/PermissionDialog.js';
-type EffortCalloutSelection = EffortLevel | undefined | 'dismiss';
-type Props = {
-  model: string;
-  onDone: (selection: EffortCalloutSelection) => void;
-};
 const AUTO_DISMISS_MS = 30_000;
 export function EffortCallout(t0) {
   const $ = _c(18);
@@ -241,23 +233,6 @@ export function shouldShowEffortCallout(model: string): boolean {
   if (config.numStartups <= 1) {
     markV2Dismissed();
     return false;
-  }
-
-  // Pro users already had medium default before this PR. Show the new copy,
-  // but skip if they already saw the v1 dialog — no point nagging twice.
-  if (isProSubscriber()) {
-    if (config.effortCalloutDismissed) {
-      markV2Dismissed();
-      return false;
-    }
-    return getOpusDefaultEffortConfig().enabled;
-  }
-
-  // Max/Team are the target of the tengu_grey_step2 config.
-  // Don't mark dismissed when config is disabled — they should see the dialog
-  // once it's enabled for them.
-  if (isMaxSubscriber() || isTeamSubscriber()) {
-    return getOpusDefaultEffortConfig().enabled;
   }
 
   // Everyone else (free tier, API key, non-subscribers): not in scope.

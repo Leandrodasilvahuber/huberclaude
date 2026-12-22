@@ -23,7 +23,6 @@ import type {
 } from '../types/message.js'
 import type { OrphanedPermission } from '../types/textInputTypes.js'
 import { logForDebugging } from './debug.js'
-import { isEnvTruthy } from './envUtils.js'
 import { isFsInaccessible } from './errors.js'
 import { getFileModificationTime, stripLineNumberPrefix } from './file.js'
 import { readFileSyncWithMetadata } from './fileRead.js'
@@ -167,10 +166,9 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
         message.data.type === 'powershell_progress'
       ) {
         // Filter bash progress to send only one per minute
-        // Only emit for Claude Code Remote for now
+        // Only emit for HuberClaude Remote for now
         if (
-          !isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
-          !process.env.CLAUDE_CODE_CONTAINER_ID
+          !process.env.OPENCLAUDE_CONTAINER_ID
         ) {
           break
         }
@@ -331,7 +329,9 @@ export async function* handleOrphanedPermission(
     [finalToolUseBlock],
     [assistantMessage],
     canUseTool,
-    processUserInputContext,
+    // Recovery runs before query() assigns a turn identity. Keep each
+    // independently approved action out of the process-wide fallback state.
+    { ...processUserInputContext, doomLoopKey: {} },
   )) {
     if (update.message) {
       mutableMessages.push(update.message)

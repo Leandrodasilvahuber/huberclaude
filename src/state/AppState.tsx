@@ -1,5 +1,4 @@
 import { c as _c } from "react-compiler-runtime";
-import { feature } from 'bun:bundle';
 import React, { useContext, useEffect, useState, useSyncExternalStore } from 'react';
 import { MailboxProvider } from '../context/mailbox.js';
 import { useEffectEventCompat } from '../hooks/useEffectEventCompat.js';
@@ -14,7 +13,7 @@ import { createStore } from './store.js';
 /* eslint-disable @typescript-eslint/no-require-imports */
 const VoiceProvider: (props: {
   children: React.ReactNode;
-}) => React.ReactNode = feature('VOICE_MODE') ? require('../context/voice.js').VoiceProvider : ({
+}) => React.ReactNode = ({
   children
 }) => children;
 
@@ -142,7 +141,7 @@ function useAppStore(): AppStateStore {
  * ```
  */
 export function useAppState<T>(selector: (state: AppState) => T): T;
-export function useAppState<T>(selector: IfAny<T, T, never>): any;
+export function useAppState<T>(selector: IfAny<T, T, never>): T;
 export function useAppState<T>(selector: (state: AppState) => T): T {
   const store = useAppStore();
   const selectorRef = React.useRef<(state: AppState) => T>(selector);
@@ -184,7 +183,7 @@ export function useAppStateMaybeOutsideOfProvider<T>(
 ): T | undefined;
 export function useAppStateMaybeOutsideOfProvider<T>(
   selector: IfAny<T, T, never>,
-): any;
+): T | undefined;
 export function useAppStateMaybeOutsideOfProvider<T>(
   selector: (state: AppState) => T,
 ): T | undefined {

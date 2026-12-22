@@ -20,7 +20,6 @@ import type {
   PermissionDecisionReason,
   PermissionDenyDecision,
 } from '../../types/permissions.js'
-import { setClassifierApproval } from '../../utils/classifierApprovals.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { requestAbort } from '../../utils/interruptionTrace.js'
 import { executePermissionRequestHooks } from '../../utils/hooks.js'
@@ -33,19 +32,21 @@ import {
 } from '../../utils/messages.js'
 import type { PermissionDecision } from '../../utils/permissions/PermissionResult.js'
 import {
+  checkWriteBoundaryForAskRule,
   checkPlanModePermissions,
   checkRuleBasedPermissions,
   revalidatePlanModePermissionAllowWithRaceGuard,
   samePermissionAskConstraint,
+  suppressPromptIfConfigured,
 } from '../../utils/permissions/permissions.js'
 import {
   applyPermissionUpdate,
+  applyPermissionUpdates,
   filterPermissionRequestHookUpdates,
   persistPermissionUpdates,
   supportsPersistence,
 } from '../../utils/permissions/PermissionUpdate.js'
 import {
-  applyPermissionUpdateToLiveContext,
   applyPermissionUpdatesToLiveContext,
   getPermissionModeChangeRequestDecision,
 } from '../../utils/permissions/permissionSetup.js'
@@ -178,7 +179,15 @@ function createPermissionContext(
         toolName: sanitizeToolNameForAnalytics(tool.name),
       })
     },
-    async persistPermissions(
+    // Validation for permission updates is awaited (mode changes consult
+    // getPermissionModeChangeRequestDecision); the commit is synchronous.
+    // Splitting them lets callers run the boundary decision between the
+    // two, so the denial they most need to keep clean cannot follow a
+    // committed update. Denies that require committed state still run
+    // after: plan-mode revalidation needs a setMode update live to
+    // evaluate the input under the mode it just entered, and the update
+    // stands through that deny by design.
+    async preparePermissionUpdates(
       updates: PermissionUpdate[],
       hookPlanModeWasActive?: boolean,
     ) {
@@ -187,9 +196,9 @@ function createPermissionContext(
           toolUseContext.options.permissionSessionId,
         )
       ) {
-        return false
+        return null
       }
-      if (updates.length === 0) return false
+      if (updates.length === 0) return null
       const validationRootState =
         toolUseContext.getRootAppState?.() ?? toolUseContext.getAppState()
       const validatedUpdates: PermissionUpdate[] = []
@@ -218,7 +227,7 @@ function createPermissionContext(
           update,
         )
       }
-      if (validatedUpdates.length === 0) return false
+      if (validatedUpdates.length === 0) return null
       const latestAppState = toolUseContext.getAppState()
       const rootAppState =
         toolUseContext.getRootAppState?.() ?? latestAppState
@@ -231,23 +240,48 @@ function createPermissionContext(
                 latestAppState.toolPermissionContext.mode === 'plan' ||
                 rootAppState.toolPermissionContext.mode === 'plan',
             )
-      if (updatesToApply.length === 0) return false
+      if (updatesToApply.length === 0) return null
       if (
         !isPermissionSessionActive(
           toolUseContext.options.permissionSessionId,
         )
       ) {
-        return false
+        return null
       }
+      return {
+        updatesToApply,
+        shouldPersist: updatesToApply.some(update =>
+          supportsPersistence(update.destination),
+        ),
+      }
+    },
+    commitPermissionUpdates(prepared: {
+      updatesToApply: PermissionUpdate[]
+      shouldPersist: boolean
+    }): boolean {
+      // Recompute against the live root context so concurrent updates
+      // applied since preparation are carried forward, not clobbered.
+      const latestAppState = toolUseContext.getAppState()
+      const rootAppState =
+        toolUseContext.getRootAppState?.() ?? latestAppState
       const updatedContext = applyPermissionUpdatesToLiveContext(
         rootAppState.toolPermissionContext,
-        updatesToApply,
+        prepared.updatesToApply,
       )
-      persistPermissionUpdates(updatesToApply)
+      persistPermissionUpdates(prepared.updatesToApply)
       setToolPermissionContext(updatedContext)
-      return updatesToApply.some(update =>
-        supportsPersistence(update.destination),
+      return prepared.shouldPersist
+    },
+    async persistPermissions(
+      updates: PermissionUpdate[],
+      hookPlanModeWasActive?: boolean,
+    ) {
+      const prepared = await this.preparePermissionUpdates(
+        updates,
+        hookPlanModeWasActive,
       )
+      if (!prepared) return false
+      return this.commitPermissionUpdates(prepared)
     },
     resolveIfAborted(resolve: (decision: PermissionDecision) => void) {
       if (!toolUseContext.abortController.signal.aborted) return false
@@ -256,19 +290,21 @@ function createPermissionContext(
       return true
     },
     cancelAndAbort(
-      feedback?: string,
+      rejection?: string | { reason: string },
       isAbort?: boolean,
       contentBlocks?: ContentBlockParam[],
       abortTrace?: { source: string; causalEventId?: string },
     ): PermissionDecision {
+      const feedback = typeof rejection === 'string' ? rejection : undefined
+      const reason = typeof rejection === 'string' ? rejection : rejection?.reason
       const sub = !!toolUseContext.agentId
-      const baseMessage = feedback
-        ? `${sub ? SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX : REJECT_MESSAGE_WITH_REASON_PREFIX}${feedback}`
+      const baseMessage = reason
+        ? `${sub ? SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX : REJECT_MESSAGE_WITH_REASON_PREFIX}${reason}`
         : sub
           ? SUBAGENT_REJECT_MESSAGE
           : REJECT_MESSAGE
       const message = sub ? baseMessage : withMemoryCorrectionHint(baseMessage)
-      if (isAbort || (!feedback && !contentBlocks?.length && !sub)) {
+      if (isAbort || (!reason && !contentBlocks?.length && !sub)) {
         logForDebugging(
           `Aborting: tool=${tool.name} isAbort=${isAbort} hasFeedback=${!!feedback} isSubagent=${sub}`,
         )
@@ -279,7 +315,7 @@ function createPermissionContext(
           controllerRole: 'query-root',
         })
       }
-      return { behavior: 'ask', message, contentBlocks }
+      return { behavior: 'ask', message, contentBlocks, ...(feedback ? { rejectFeedback: feedback } : {}) }
     },
     ...(feature('BASH_CLASSIFIER')
       ? {
@@ -312,17 +348,6 @@ function createPermissionContext(
               )
             if (planModeDecision) {
               return planModeDecision
-            }
-            if (
-              feature('TRANSCRIPT_CLASSIFIER') &&
-              classifierDecision.type === 'classifier'
-            ) {
-              const matchedRule = classifierDecision.reason.match(
-                /^Allowed by prompt rule: "(.+)"$/,
-              )?.[1]
-              if (matchedRule) {
-                setClassifierApproval(toolUseID, matchedRule)
-              }
             }
             logPermissionDecision(
               { tool, input, toolUseContext, messageId, toolUseID },
@@ -361,7 +386,7 @@ function createPermissionContext(
       for await (const hookResult of executePermissionRequestHooks(
         tool.name,
         toolUseID,
-        input,
+        candidateInput,
         toolUseContext,
         permissionMode,
         suggestions,
@@ -371,6 +396,18 @@ function createPermissionContext(
           const decision = hookResult.permissionRequestResult
           if (decision.behavior === 'allow') {
             const finalInput = decision.updatedInput ?? updatedInput ?? input
+            // A hook can allow with an updatedInput pointing outside the
+            // working directories. Recheck the hard write boundary on the
+            // input actually being allowed; tool.checkPermissions never
+            // sees finalInput here.
+            const writeBoundary = checkWriteBoundaryForAskRule(
+              tool,
+              finalInput,
+              toolUseContext.getAppState().toolPermissionContext,
+            )
+            if (writeBoundary) {
+              return writeBoundary
+            }
             const finalPlanMode =
               enforcePlanMode ||
               toolUseContext.getAppState().toolPermissionContext.mode ===
@@ -401,7 +438,7 @@ function createPermissionContext(
                 finalRuleDecision,
               )
             ) {
-              return finalRuleDecision
+              return suppressPromptIfConfigured(tool, finalRuleDecision)
             }
             return await this.handleHookAllow(
               finalInput,
@@ -503,8 +540,66 @@ function createPermissionContext(
       if (revalidation) {
         return revalidation
       }
-      const acceptedPermanentUpdates =
-        await this.persistPermissions(permissionUpdates, planModeWasActive)
+      if (permissionUpdates.length > 0) {
+        // A user allow can carry updates that remove the working directory
+        // containing the accepted write. Stage purely and revalidate the
+        // boundary before anything is applied or persisted.
+        const stagedContext = applyPermissionUpdates(
+          toolUseContext.getAppState().toolPermissionContext,
+          permissionUpdates,
+        )
+        const postUpdateWriteBoundary = checkWriteBoundaryForAskRule(
+          tool,
+          updatedInput,
+          stagedContext,
+        )
+        if (postUpdateWriteBoundary) {
+          return postUpdateWriteBoundary
+        }
+      }
+      const preparedUpdates = await this.preparePermissionUpdates(
+        permissionUpdates,
+        planModeWasActive,
+      )
+      if (
+        !ownerDecisionAuthorized &&
+        !isPermissionSessionActive(
+          toolUseContext.options.permissionSessionId,
+        )
+      ) {
+        return buildInactivePermissionSessionDecision()
+      }
+      const userModified = tool.inputsEquivalent
+        ? !tool.inputsEquivalent(input, updatedInput)
+        : false
+      // A user edit in the prompt UI can move the target outside the
+      // working directories; the write boundary is a hard cap, not a
+      // prompt, so it applies to user allows the same as hook allows.
+      // This is the last check that can deny before the updates commit:
+      // a directory removed during the awaited validation above must
+      // reject the allow without leaving its updates applied. Evaluate
+      // the live context merged with the prepared updates so an allow
+      // that adds the covering directory itself is not denied.
+      const writeBoundary = checkWriteBoundaryForAskRule(
+        tool,
+        updatedInput,
+        preparedUpdates
+          ? applyPermissionUpdates(
+              toolUseContext.getAppState().toolPermissionContext,
+              preparedUpdates.updatesToApply,
+            )
+          : toolUseContext.getAppState().toolPermissionContext,
+      )
+      if (writeBoundary) {
+        return writeBoundary
+      }
+      if (preparedUpdates) {
+        this.commitPermissionUpdates(preparedUpdates)
+      }
+      // Plan-mode revalidation runs after the commit on purpose: a
+      // setMode update has to be live for the check to evaluate
+      // updatedInput under the mode the approval just entered, and the
+      // mode change itself stands even when the input is denied.
       const finalRevalidation =
         await revalidatePlanModePermissionAllowWithRaceGuard(
           tool,
@@ -516,24 +611,27 @@ function createPermissionContext(
       if (finalRevalidation) {
         return finalRevalidation
       }
-      if (
-        !ownerDecisionAuthorized &&
-        !isPermissionSessionActive(
-          toolUseContext.options.permissionSessionId,
-        )
-      ) {
-        return buildInactivePermissionSessionDecision()
+      // The revalidation above is awaited; recheck the live boundary one
+      // last time in case a concurrent decision removed the covering
+      // directory during that wait.
+      const finalWriteBoundary = checkWriteBoundaryForAskRule(
+        tool,
+        updatedInput,
+        toolUseContext.getAppState().toolPermissionContext,
+      )
+      if (finalWriteBoundary) {
+        return finalWriteBoundary
       }
       this.logDecision(
         {
           decision: 'accept',
-          source: { type: 'user', permanent: acceptedPermanentUpdates },
+          source: {
+            type: 'user',
+            permanent: preparedUpdates?.shouldPersist ?? false,
+          },
         },
         { input: updatedInput, permissionPromptStartTimeMs },
       )
-      const userModified = tool.inputsEquivalent
-        ? !tool.inputsEquivalent(input, updatedInput)
-        : false
       const trimmedFeedback = feedback?.trim()
       return this.buildAllow(updatedInput, {
         userModified,
@@ -557,8 +655,61 @@ function createPermissionContext(
       ) {
         return buildInactivePermissionSessionDecision()
       }
-      const acceptedPermanentUpdates =
-        await this.persistPermissions(permissionUpdates, planModeWasActive)
+      if (permissionUpdates.length > 0) {
+        // A hook allow can carry updates that remove the working directory
+        // containing the accepted write. Stage purely and revalidate the
+        // boundary before anything is applied or persisted.
+        const stagedContext = applyPermissionUpdates(
+          toolUseContext.getAppState().toolPermissionContext,
+          permissionUpdates,
+        )
+        const postUpdateWriteBoundary = checkWriteBoundaryForAskRule(
+          tool,
+          finalInput,
+          stagedContext,
+        )
+        if (postUpdateWriteBoundary) {
+          return postUpdateWriteBoundary
+        }
+      }
+      const preparedUpdates = await this.preparePermissionUpdates(
+        permissionUpdates,
+        planModeWasActive,
+      )
+      if (
+        !ownerDecisionAuthorized &&
+        !isPermissionSessionActive(
+          toolUseContext.options.permissionSessionId,
+        )
+      ) {
+        return buildInactivePermissionSessionDecision()
+      }
+      // Recheck the boundary before committing the updates: the
+      // awaited validation above can overlap a concurrent decision that
+      // removed the directory covering finalInput, and a denied allow
+      // must not leave its updates applied. Evaluate the live context
+      // merged with the prepared updates so an allow that adds the
+      // covering directory itself is not denied.
+      const writeBoundary = checkWriteBoundaryForAskRule(
+        tool,
+        finalInput,
+        preparedUpdates
+          ? applyPermissionUpdates(
+              toolUseContext.getAppState().toolPermissionContext,
+              preparedUpdates.updatesToApply,
+            )
+          : toolUseContext.getAppState().toolPermissionContext,
+      )
+      if (writeBoundary) {
+        return writeBoundary
+      }
+      if (preparedUpdates) {
+        this.commitPermissionUpdates(preparedUpdates)
+      }
+      // Plan-mode revalidation runs after the commit on purpose: a
+      // setMode update has to be live for the check to evaluate
+      // finalInput under the mode the approval just entered, and the
+      // mode change itself stands even when the input is denied.
       const postUpdatePlanModeDecision =
         await revalidatePlanModePermissionAllowWithRaceGuard(
           tool,
@@ -571,18 +722,24 @@ function createPermissionContext(
       if (postUpdatePlanModeDecision) {
         return postUpdatePlanModeDecision
       }
-      if (
-        !ownerDecisionAuthorized &&
-        !isPermissionSessionActive(
-          toolUseContext.options.permissionSessionId,
-        )
-      ) {
-        return buildInactivePermissionSessionDecision()
+      // The revalidation above is awaited; recheck the live boundary one
+      // last time in case a concurrent decision removed the covering
+      // directory during that wait.
+      const finalWriteBoundary = checkWriteBoundaryForAskRule(
+        tool,
+        finalInput,
+        toolUseContext.getAppState().toolPermissionContext,
+      )
+      if (finalWriteBoundary) {
+        return finalWriteBoundary
       }
       this.logDecision(
         {
           decision: 'accept',
-          source: { type: 'hook', permanent: acceptedPermanentUpdates },
+          source: {
+            type: 'hook',
+            permanent: preparedUpdates?.shouldPersist ?? false,
+          },
         },
         { input: finalInput, permissionPromptStartTimeMs },
       )
@@ -625,6 +782,14 @@ function createPermissionContext(
         { decision: 'accept', source: { type: 'classifier' } },
         { input: finalInput, permissionPromptStartTimeMs },
       )
+      const writeBoundary = checkWriteBoundaryForAskRule(
+        tool,
+        finalInput,
+        toolUseContext.getAppState().toolPermissionContext,
+      )
+      if (writeBoundary) {
+        return writeBoundary
+      }
       return this.buildAllow(finalInput, { decisionReason })
     },
     pushToQueue(item: ToolUseConfirm) {

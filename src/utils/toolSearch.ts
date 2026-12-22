@@ -30,15 +30,9 @@ import {
   TOOL_TOKEN_COUNT_OVERHEAD,
 } from './analyzeContext.js'
 import { count } from './array.js'
-import { getMergedBetas } from './betas.js'
 import { getContextWindowForModel } from './context.js'
 import { logForDebugging } from './debug.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
-import {
-  getAPIProvider,
-  isFirstPartyAnthropicBaseUrl,
-  type LegacyAPIProvider,
-} from './model/providers.js'
 import { jsonStringify } from './slowOperations.js'
 import { zodToJsonSchema } from './zodToJsonSchema.js'
 
@@ -103,8 +97,7 @@ const CHARS_PER_TOKEN = 2.5
  * Get the token threshold for auto-enabling tool search for a given model.
  */
 function getAutoToolSearchTokenThreshold(model: string): number {
-  const betas = getMergedBetas(model)
-  const contextWindow = getContextWindowForModel(model, betas)
+  const contextWindow = getContextWindowForModel(model)
   const percentage = getAutoToolSearchPercentage() / 100
   return Math.floor(contextWindow * percentage)
 }
@@ -171,51 +164,14 @@ export type ToolSearchMode = 'tst' | 'tst-auto' | 'standard'
  *   (unset)               tst (default: always defer MCP and shouldDefer tools)
  */
 /**
- * Providers whose requests leave on the raw Anthropic wire format. Tool search
- * emits beta API shapes there (defer_loading on tool definitions,
- * tool_reference content blocks, the beta header), so the experimental-betas
- * kill switch must be honoured. Every other provider goes through a converter
- * (OpenAI shims, Gemini Vertex client) that re-renders those shapes into
- * plain text / plain function schemas — no beta shape ever reaches the wire,
- * so the kill switch has nothing to protect and must not disable deferral
- * (sending hundreds of inline MCP tools crashes e.g. the Codex backend).
- */
-const ANTHROPIC_WIRE_PROVIDERS: ReadonlySet<LegacyAPIProvider> = new Set([
-  'firstParty',
-  'bedrock',
-  'vertex',
-  'foundry',
-  'minimax',
-])
-
-/**
  * Pure resolver for the tool search mode — injectable env/provider for tests.
  */
 export function resolveToolSearchMode(
   env: {
     ENABLE_TOOL_SEARCH?: string
-    CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS?: string
     [key: string]: string | undefined
   },
-  provider: LegacyAPIProvider,
 ): ToolSearchMode {
-  // CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS is a kill switch for beta API
-  // features. Tool search emits defer_loading on tool definitions and
-  // tool_reference content blocks — both require the API to accept a beta
-  // header. When the kill switch is set, force 'standard' so no beta shapes
-  // reach the wire, even if ENABLE_TOOL_SEARCH is also set. This is the
-  // explicit escape hatch for proxy gateways that the heuristic in
-  // isToolSearchEnabledOptimistic doesn't cover. Scoped to Anthropic-wire
-  // providers: converted wires (OpenAI shims, Gemini Vertex) never carry
-  // beta shapes, so deferral stays available there.
-  // github.com/anthropics/claude-code/issues/20031
-  if (
-    isEnvTruthy(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS) &&
-    ANTHROPIC_WIRE_PROVIDERS.has(provider)
-  ) {
-    return 'standard'
-  }
-
   const value = env.ENABLE_TOOL_SEARCH
 
   // Handle auto:N syntax - check edge cases first
@@ -232,7 +188,7 @@ export function resolveToolSearchMode(
 }
 
 export function getToolSearchMode(): ToolSearchMode {
-  return resolveToolSearchMode(process.env, getAPIProvider())
+  return resolveToolSearchMode(process.env)
 }
 
 /**
@@ -321,37 +277,6 @@ export function isToolSearchEnabledOptimistic(): boolean {
       loggedOptimistic = true
       logForDebugging(
         `[ToolSearch:optimistic] mode=${mode}, ENABLE_TOOL_SEARCH=${process.env.ENABLE_TOOL_SEARCH}, result=false`,
-      )
-    }
-    return false
-  }
-
-  // tool_reference is a beta content type that third-party API gateways
-  // (ANTHROPIC_BASE_URL proxies) typically don't support. When the provider
-  // is 'firstParty' but the base URL points elsewhere, the proxy will reject
-  // tool_reference blocks with a 400. Vertex/Bedrock/Foundry are unaffected —
-  // they have their own endpoints and beta headers.
-  // https://github.com/anthropics/claude-code/issues/30912
-  //
-  // HOWEVER: some proxies DO support tool_reference (LiteLLM passthrough,
-  // Cloudflare AI Gateway, corp gateways that forward beta headers). The
-  // blanket disable breaks defer_loading for those users — all MCP tools
-  // loaded into main context instead of on-demand (gh-31936 / CC-457,
-  // likely the real cause of CC-330 "v2.1.70 defer_loading regression").
-  // This gate only applies when ENABLE_TOOL_SEARCH is unset/empty (default
-  // behavior). Setting any non-empty value — 'true', 'auto', 'auto:N' —
-  // means the user is explicitly configuring tool search and asserts their
-  // setup supports it. The falsy check (rather than === undefined) aligns
-  // with getToolSearchMode(), which also treats "" as unset.
-  if (
-    !process.env.ENABLE_TOOL_SEARCH &&
-    getAPIProvider() === 'firstParty' &&
-    !isFirstPartyAnthropicBaseUrl()
-  ) {
-    if (!loggedOptimistic) {
-      loggedOptimistic = true
-      logForDebugging(
-        `[ToolSearch:optimistic] disabled: ANTHROPIC_BASE_URL=${process.env.ANTHROPIC_BASE_URL} is not a first-party Anthropic host. Set ENABLE_TOOL_SEARCH=true (or auto / auto:N) if your proxy forwards tool_reference blocks.`,
       )
     }
     return false
@@ -675,7 +600,6 @@ export type DeferredToolsDeltaScanContext = {
  */
 export function isDeferredToolsDeltaEnabled(): boolean {
   return (
-    process.env.USER_TYPE === 'ant' ||
     getFeatureValue_CACHED_MAY_BE_STALE('tengu_glacier_2xr', false)
   )
 }

@@ -1,22 +1,17 @@
-import chalk from 'chalk';
+import { getConfigurationWarnings } from './doctorDiagnostic.js';
 import figures from 'figures';
 import * as React from 'react';
 import { color, Text } from '../ink.js';
 import type { MCPServerConnection } from '../services/mcp/types.js';
-import { getAccountInformation, isClaudeAISubscriber } from './auth.js';
 import { getLargeMemoryFiles, getMemoryFiles, MAX_MEMORY_CHARACTER_COUNT } from './claudemd.js';
-import { getDoctorDiagnostic } from './doctorDiagnostic.js';
-import { isEnvTruthy } from './envUtils.js';
 import { getDisplayPath } from './file.js';
 import { formatNumber } from './format.js';
 import { getIdeClientName, type IDEExtensionInstallationStatus, isJetBrainsIde, toIDEDisplayName } from './ide.js';
-import { getClaudeAiUserDefaultModelDescription, modelDisplayString } from './model/model.js';
+import { modelDisplayString } from './model/model.js';
 import { getAPIProvider, type APIProvider } from './model/providers.js';
 import { resolveProviderRequest } from '../services/api/providerConfig.js';
 import { getMTLSConfig } from './mtls.js';
-import { checkInstall } from './nativeInstaller/index.js';
 import { getProxyUrl } from './proxy.js';
-import { SandboxManager } from './sandbox/sandbox-adapter.js';
 import { getSettingsWithAllErrors } from './settings/allErrors.js';
 import { getEnabledSettingSources, getSettingSourceDisplayNameCapitalized } from './settings/constants.js';
 import { getManagedFileSettingsPresence, getPolicySettingsOrigin, getSettingsForSource } from './settings/settings.js';
@@ -28,7 +23,6 @@ import {
   getRouteDefaultBaseUrl,
   getRouteDefaultModel,
   getRouteLabel,
-  getRouteProviderTypeLabel,
   resolveActiveRouteIdFromEnv,
 } from '../integrations/routeMetadata.js';
 export type Property = {
@@ -333,7 +327,7 @@ function buildRouteResolutionEnv(): NodeJS.ProcessEnv {
  */
 function resolveDisplayRouteId(): string | null {
   const routeId = resolveActiveRouteIdFromEnv(buildRouteResolutionEnv());
-  if (!routeId || routeId === 'custom' || routeId === 'anthropic') {
+  if (!routeId || routeId === 'custom') {
     return null;
   }
   return routeId;
@@ -395,14 +389,7 @@ function getOpenAICompatibleModelForStatus(
   );
 }
 export function buildSandboxProperties(): Property[] {
-  if (process.env.USER_TYPE !== 'ant') {
-    return [];
-  }
-  const isSandboxed = SandboxManager.isSandboxingEnabled();
-  return [{
-    label: 'Bash Sandbox',
-    value: isSandboxed ? 'Enabled' : 'Disabled'
-  }];
+  return [];
 }
 export function buildIDEProperties(mcpClients: MCPServerConnection[], ideInstallationStatus: IDEExtensionInstallationStatus | null = null, theme: ThemeName): Property[] {
   const ideClient = mcpClients?.find(client => client.name === 'ide');
@@ -541,12 +528,7 @@ export function buildSettingSourcesProperties(): Property[] {
     value: sourceNames
   }];
 }
-export async function buildInstallationDiagnostics(): Promise<Diagnostic[]> {
-  const installWarnings = await checkInstall();
-  return installWarnings.map(warning => warning.message);
-}
 export async function buildInstallationHealthDiagnostics(): Promise<Diagnostic[]> {
-  const diagnostic = await getDoctorDiagnostic();
   const items: Diagnostic[] = [];
   const {
     errors: validationErrors
@@ -557,54 +539,8 @@ export async function buildInstallationHealthDiagnostics(): Promise<Diagnostic[]
     items.push(`Found invalid settings files: ${fileList}. They will be ignored.`);
   }
 
-  // Add warnings from doctor diagnostic (includes leftover installations, config mismatches, etc.)
-  diagnostic.warnings.forEach(warning => {
-    items.push(warning.issue);
-  });
-  if (diagnostic.hasUpdatePermissions === false) {
-    items.push('No write permissions for auto-updates (requires sudo)');
-  }
+  items.push(...(await getConfigurationWarnings()));
   return items;
-}
-export function buildAccountProperties(): Property[] {
-  const accountInfo = getAccountInformation();
-  if (!accountInfo) {
-    return [];
-  }
-  const properties: Property[] = [];
-  if (accountInfo.subscription) {
-    properties.push({
-      label: 'Login method',
-      value: `${accountInfo.subscription} Account`
-    });
-  }
-  if (accountInfo.tokenSource) {
-    properties.push({
-      label: 'Auth token',
-      value: accountInfo.tokenSource
-    });
-  }
-  if (accountInfo.apiKeySource) {
-    properties.push({
-      label: 'API key',
-      value: accountInfo.apiKeySource
-    });
-  }
-
-  // Hide sensitive account info in demo mode
-  if (accountInfo.organization && !process.env.IS_DEMO) {
-    properties.push({
-      label: 'Organization',
-      value: accountInfo.organization
-    });
-  }
-  if (accountInfo.email && !process.env.IS_DEMO) {
-    properties.push({
-      label: 'Email',
-      value: accountInfo.email
-    });
-  }
-  return properties;
 }
 export function buildAPIProviderProperties(): Property[] {
   const apiProvider = getAPIProvider();
@@ -617,8 +553,8 @@ export function buildAPIProviderProperties(): Property[] {
     }
   }
   const routeId =
-    apiProvider === 'openai' ? resolveDisplayRouteId() : null;
-  if (apiProvider !== 'firstParty') {
+    resolveDisplayRouteId();
+  {
     // The legacy "openai" bucket collapses many concrete providers (OpenRouter,
     // Groq, Ollama, Fireworks, etc.) into a single "OpenAI-compatible" label.
     // When route resolution identifies a concrete provider, surface its real
@@ -631,29 +567,13 @@ export function buildAPIProviderProperties(): Property[] {
       value: providerLabel
     });
   }
-  if (apiProvider === 'firstParty') {
-    pushRedactedUrlProperty(
-      properties,
-      'Anthropic base URL',
-      process.env.ANTHROPIC_BASE_URL,
-      secretSource,
-    );
-  } else if (apiProvider in OPENAI_COMPATIBLE_STATUS_METADATA) {
+  if (apiProvider in OPENAI_COMPATIBLE_STATUS_METADATA) {
     const metadata =
       OPENAI_COMPATIBLE_STATUS_METADATA[apiProvider]!;
-    const transportLabel = routeId
-      ? getRouteProviderTypeLabel(routeId)
-      : null;
     const redactionSource: SecretValueSource = {
       ...secretSource,
       ...buildRouteSecretSource(routeId),
     };
-    if (transportLabel) {
-      properties.push({
-        label: 'Transport',
-        value: transportLabel,
-      });
-    }
     pushRedactedUrlProperty(
       properties,
       metadata.baseUrlLabel,
@@ -693,13 +613,13 @@ export function buildAPIProviderProperties(): Property[] {
     });
   }
   if (mtlsConfig) {
-    if (mtlsConfig.cert && process.env.CLAUDE_CODE_CLIENT_CERT) {
+    if (mtlsConfig.cert && process.env.OPENCLAUDE_CLIENT_CERT) {
       properties.push({
         label: 'mTLS client cert',
-        value: redactPathForStatus(process.env.CLAUDE_CODE_CLIENT_CERT)
+        value: redactPathForStatus(process.env.OPENCLAUDE_CLIENT_CERT)
       });
     }
-    if (mtlsConfig.key && process.env.CLAUDE_CODE_CLIENT_KEY) {
+    if (mtlsConfig.key && process.env.OPENCLAUDE_CLIENT_KEY) {
       properties.push({
         label: 'mTLS client key',
         value: 'configured'
@@ -710,9 +630,5 @@ export function buildAPIProviderProperties(): Property[] {
 }
 export function getModelDisplayLabel(mainLoopModel: string | null): string {
   let modelLabel = modelDisplayString(mainLoopModel);
-  if (mainLoopModel === null && isClaudeAISubscriber()) {
-    const description = getClaudeAiUserDefaultModelDescription();
-    modelLabel = `${chalk.bold('Default')} ${description}`;
-  }
   return modelLabel;
 }

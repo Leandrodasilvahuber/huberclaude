@@ -1,17 +1,16 @@
 import {
+  DEFAULT_OPENROUTER_BASE_URL,
   getOpenRouterConfig,
-  getProviderSettings,
-  PROVIDERS,
-  resolveProviderApiKey,
+  OPENROUTER_LABEL,
+  resolveOpenRouterApiKey,
   saveOpenRouterConfig,
   type MelhorModelo,
-  type ProviderDefinition,
 } from './openclaudeConfig.js'
 import { createCombinedAbortSignal } from './combinedAbortSignal.js'
 
 export type { MelhorModelo }
 
-const TOP_POR_PROVEDOR = 3
+const TOTAL_TESTADOS = 8
 
 const FETCH_TIMEOUT_MS = 15_000
 
@@ -46,12 +45,11 @@ function parseModels(payload: unknown): { id: string; promptPrice: number | null
   return out
 }
 
-/** Busca modelos de um provedor via seu endpoint /models (OpenAI-compatível). */
+/** Busca os modelos no endpoint /models do OpenRouter. */
 export async function fetchProviderModels(
-  provider: ProviderDefinition,
+  baseUrl: string,
   apiKey: string,
 ): Promise<{ id: string; promptPrice: number | null; completionPrice: number | null }[]> {
-  const baseUrl = provider.baseUrl.replace(/\/+$/, '')
   const { signal, cleanup } = createCombinedAbortSignal(undefined, {
     timeoutMs: FETCH_TIMEOUT_MS,
   })
@@ -73,11 +71,10 @@ export async function fetchProviderModels(
 
 /** Testa se um modelo responde a uma requisição de conclusão mínima. */
 export async function testarModelo(
-  provider: ProviderDefinition,
+  baseUrl: string,
   apiKey: string,
   model: string,
 ): Promise<boolean> {
-  const baseUrl = provider.baseUrl.replace(/\/+$/, '')
   const { signal, cleanup } = createCombinedAbortSignal(undefined, {
     timeoutMs: FETCH_TIMEOUT_MS,
   })
@@ -143,27 +140,13 @@ function pesoPara(id: string): number {
   return 0
 }
 
-/**
- * Filtra apenas modelos grátis: preço 0/0, todos quando o provedor inteiro é
- * grátis (ModelScope, sem preço no /models) e os freeModels do provedor, mesmo
- * os que o /models omite (Z.ai).
- */
+/** Filtra apenas os modelos com preço 0/0. */
 export function filtrarGratis(
   modelos: { id: string; promptPrice: number | null; completionPrice: number | null }[],
-  freeModels: readonly string[] | undefined,
-  todosGratis = false,
 ): string[] {
-  const free = new Set(freeModels ?? [])
-  const ids = modelos
-    .filter(
-      m =>
-        todosGratis ||
-        free.has(m.id) ||
-        (m.promptPrice === 0 && m.completionPrice === 0),
-    )
+  return modelos
+    .filter(m => m.promptPrice === 0 && m.completionPrice === 0)
     .map(m => m.id)
-  const listados = new Set(ids)
-  return [...ids, ...(freeModels ?? []).filter(id => !listados.has(id))]
 }
 
 /** Lista salva por /melhores-atualizar e lida por /melhores. */
@@ -171,55 +154,36 @@ export function readMelhores(): MelhorModelo[] {
   return getOpenRouterConfig().melhores ?? []
 }
 
-function baseUrlDe(provider: ProviderDefinition): ProviderDefinition {
-  const override = getProviderSettings(provider.id).baseUrl?.trim()
-  return override ? { ...provider, baseUrl: override } : provider
-}
-
-async function atualizarProvedor(
-  provider: ProviderDefinition,
-): Promise<{ linhas: string[]; ativos: MelhorModelo[] }> {
-  const apiKey = resolveProviderApiKey(provider.id)
-  if (!apiKey) return { linhas: [`${provider.label}: sem chave, pulando`], ativos: [] }
-  const alvo = baseUrlDe(provider)
-  let modelos: Awaited<ReturnType<typeof fetchProviderModels>> = []
-  try {
-    modelos = await fetchProviderModels(alvo, apiKey)
-  } catch {
-    // Sem a lista ainda dá para testar os freeModels conhecidos.
-  }
-  const gratis = filtrarGratis(
-    modelos,
-    provider.freeModels,
-    provider.priceLabel === 'grátis',
-  )
-  if (gratis.length === 0) {
-    return { linhas: [`${provider.label}: nenhum modelo grátis encontrado`], ativos: [] }
-  }
-  const top = ordenarPorCapacidade(
-    gratis.map(id => ({ id, promptPrice: 0, completionPrice: 0 })),
-  ).slice(0, TOP_POR_PROVEDOR)
-  const resultados = await Promise.all(
-    top.map(model => testarModelo(alvo, apiKey, model).catch(() => false)),
-  )
-  const ativos = top
-    .filter((_, i) => resultados[i])
-    .map(model => ({ provider: provider.id, model, label: provider.label }))
-  const falhos = top.filter((_, i) => !resultados[i])
-  const linhas = [
-    `${provider.label}: ${ativos.length ? ativos.map(a => a.model).join(', ') : 'nenhum respondeu'}`,
-    ...(falhos.length ? [`  indisponíveis: ${falhos.join(', ')}`] : []),
-  ]
-  return { linhas, ativos }
-}
-
-/** Busca e testa os grátis de todos os provedores e salva a lista /melhores. */
+/** Busca e testa os modelos grátis do OpenRouter e salva a lista /melhores. */
 export async function atualizarMelhores(): Promise<{
   linhas: string[]
   lista: MelhorModelo[]
 }> {
-  const porProvedor = await Promise.all(PROVIDERS.map(atualizarProvedor))
-  const lista = porProvedor.flatMap(r => r.ativos)
-  saveOpenRouterConfig({ melhores: lista })
-  return { linhas: porProvedor.flatMap(r => r.linhas), lista }
+  const apiKey = resolveOpenRouterApiKey()
+  if (!apiKey) throw new Error('sem chave do OpenRouter; configure com /login')
+  const baseUrl = (
+    getOpenRouterConfig().baseUrl?.trim() || DEFAULT_OPENROUTER_BASE_URL
+  ).replace(/\/+$/, '')
+  const gratis = filtrarGratis(await fetchProviderModels(baseUrl, apiKey))
+  const top = ordenarPorCapacidade(
+    gratis.map(id => ({ id, promptPrice: 0, completionPrice: 0 })),
+  ).slice(0, TOTAL_TESTADOS)
+  const resultados = await Promise.all(
+    top.map(model => testarModelo(baseUrl, apiKey, model)),
+  )
+  const lista = top.filter((_, i) => resultados[i]).map(model => ({ model }))
+  const falhos = top.filter((_, i) => !resultados[i])
+  // Falha geral (rede, cota) não apaga a lista que já funcionava.
+  if (lista.length > 0) saveOpenRouterConfig({ melhores: lista })
+  const linhas = [
+    `${OPENROUTER_LABEL}: ${
+      lista.length
+        ? lista.map(item => item.model).join(', ')
+        : gratis.length
+          ? 'nenhum respondeu; lista anterior mantida'
+          : 'nenhum modelo grátis encontrado; lista anterior mantida'
+    }`,
+    ...(falhos.length ? [`  indisponíveis: ${falhos.join(', ')}`] : []),
+  ]
+  return { linhas, lista }
 }

@@ -15,13 +15,6 @@ import { getCwd } from '../../utils/cwd.js';
 import { execFileNoThrow } from '../../utils/execFileNoThrow.js';
 import { type DetectedIDEInfo, detectIDEs, detectRunningIDEs, type IdeType, isJetBrainsIde, isSupportedJetBrainsTerminal, isSupportedTerminal, toIDEDisplayName } from '../../utils/ide.js';
 import { getCurrentWorktreeSession } from '../../utils/worktree.js';
-type IDEScreenProps = {
-  availableIDEs: DetectedIDEInfo[];
-  unavailableIDEs: DetectedIDEInfo[];
-  selectedIDE?: DetectedIDEInfo | null;
-  onClose: () => void;
-  onSelect: (ide?: DetectedIDEInfo) => void;
-};
 function IDEScreen(t0) {
   const $ = _c(39);
   const {
@@ -128,7 +121,7 @@ function IDEScreen(t0) {
   }
   let t5;
   if ($[17] !== availableIDEs.length) {
-    t5 = availableIDEs.length === 0 && <Text dimColor={true}>{isSupportedJetBrainsTerminal() ? "No available IDEs detected. Please install the plugin and restart your IDE:\nhttps://docs.claude.com/s/claude-code-jetbrains" : "No available IDEs detected. Make sure your IDE has the Claude Code extension or plugin installed and is running."}</Text>;
+    t5 = availableIDEs.length === 0 && <Text dimColor={true}>{isSupportedJetBrainsTerminal() ? "No available IDEs detected. Please install the plugin and restart your IDE:\nhttps://github.com/Leandrodasilvahuber/huberclaude" : "No available IDEs detected. Make sure your IDE has the HuberClaude extension or plugin installed and is running."}</Text>;
     $[17] = availableIDEs.length;
     $[18] = t5;
   } else {
@@ -150,7 +143,7 @@ function IDEScreen(t0) {
   }
   let t7;
   if ($[24] !== availableIDEs) {
-    t7 = availableIDEs.length !== 0 && availableIDEs.some(_temp2) && <Box marginTop={1}><Text color="warning">Note: Only one Claude Code instance can be connected to VS Code at a time.</Text></Box>;
+    t7 = availableIDEs.length !== 0 && availableIDEs.some(_temp2) && <Box marginTop={1}><Text color="warning">Note: Only one HuberClaude instance can be connected to VS Code at a time.</Text></Box>;
     $[24] = availableIDEs;
     $[25] = t7;
   } else {
@@ -217,13 +210,6 @@ async function findCurrentIDE(availableIDEs: DetectedIDEInfo[], dynamicMcpConfig
   }
   return null;
 }
-type IDEOpenSelectionProps = {
-  availableIDEs: DetectedIDEInfo[];
-  onSelectIDE: (ide?: DetectedIDEInfo) => void;
-  onDone: (result?: string, options?: {
-    display?: CommandResultDisplay;
-  }) => void;
-};
 function IDEOpenSelection(t0) {
   const $ = _c(18);
   const {
@@ -436,7 +422,7 @@ export async function call(onDone: (result?: string, options?: {
     const detectedIDEs = await detectIDEs(true);
     const availableIDEs = detectedIDEs.filter(ide => ide.isValid);
     if (availableIDEs.length === 0) {
-      onDone('No IDEs with Claude Code extension detected.');
+      onDone('No IDEs with HuberClaude extension detected.');
       return null;
     }
 

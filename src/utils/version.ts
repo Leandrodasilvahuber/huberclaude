@@ -3,8 +3,10 @@ import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { coerce } from 'semver'
 
-export const OPENCLAUDE_RELEASES_URL =
-  'https://github.com/Gitlawb/openclaude/releases'
+export const PROJECT_URL = 'https://github.com/Leandrodasilvahuber/huberclaude'
+export const RELEASES_URL = `${PROJECT_URL}/releases`
+export const RELEASES_API_URL =
+  'https://api.github.com/repos/Leandrodasilvahuber/huberclaude/releases'
 
 export function normalizePublicVersion(version: string): string {
   const trimmedVersion = version.trim()
@@ -52,9 +54,16 @@ export const publicBuildVersion = normalizePublicVersion(
 )
 
 export function getReleaseTagUrl(version: string = publicBuildVersion): string {
-  return `${OPENCLAUDE_RELEASES_URL}/tag/v${normalizePublicVersion(version)}`
+  return `${RELEASES_URL}/tag/v${normalizePublicVersion(version)}`
 }
 
 export function getPublicBuildVersion(): string {
-  return MACRO.DISPLAY_VERSION ?? MACRO.VERSION
+  try {
+    return MACRO.DISPLAY_VERSION ?? MACRO.VERSION
+  } catch {
+    // Unbundled source runs have no MACRO. Return the real package version,
+    // prerelease suffix included: engine compatibility checks must see the
+    // actual host identity, not a coerced release version.
+    return readPackageVersionFromDisk() ?? fallbackBuildVersion
+  }
 }

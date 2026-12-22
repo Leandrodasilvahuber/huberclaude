@@ -1,12 +1,9 @@
-import { feature } from 'bun:bundle'
 import { toJSONSchema, z } from 'zod/v4'
 import { SandboxSettingsSchema } from '../../entrypoints/sandboxTypes.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { lazySchema } from '../lazySchema.js'
-import {
-  EXTERNAL_PERMISSION_MODES,
-  PERMISSION_MODES,
-} from '../permissions/PermissionMode.js'
+import { EXTERNAL_PERMISSION_MODES } from '../permissions/PermissionMode.js'
+import type { PluginOptionValues } from '../plugins/pluginOptionsStorage.js'
 import { MarketplaceSourceSchema } from '../plugins/schemas.js'
 import { CLAUDE_CODE_SETTINGS_SCHEMA_URL } from './constants.js'
 import { PermissionRuleSchema } from './permissionValidation.js'
@@ -35,6 +32,9 @@ export const MAX_MODEL_PRICING_ID_LENGTH = 512
 export const MAX_MODEL_TOKEN_RATE_USD_PER_MILLION = 100_000
 export const MAX_MODEL_WEB_SEARCH_RATE_USD_PER_REQUEST = 1_000
 
+export const MIN_STATUS_LINE_REFRESH_INTERVAL_SECONDS = 1
+export const MAX_STATUS_LINE_REFRESH_INTERVAL_SECONDS = 60
+
 const ModelTokenRateSchema = z
   .number()
   .finite()
@@ -42,7 +42,7 @@ const ModelTokenRateSchema = z
   .max(MAX_MODEL_TOKEN_RATE_USD_PER_MILLION)
 
 export const ModelPricingEntrySchema = z
-  .object({
+  .strictObject({
     inputTokens: ModelTokenRateSchema.describe(
       'Input-token price in USD per 1,000,000 tokens.',
     ),
@@ -65,7 +65,6 @@ export const ModelPricingEntrySchema = z
         'Web-search price in USD per request. Defaults to $0.01 when omitted.',
       ),
   })
-  .strict()
 
 const MODEL_PRICING_KEY_PREFIX = '\0'
 
@@ -139,7 +138,7 @@ export const EnvironmentVariablesSchema = lazySchema(() =>
  */
 export const PermissionsSchema = lazySchema(() =>
   z
-    .object({
+    .looseObject({
       allow: z
         .array(PermissionRuleSchema())
         .optional()
@@ -156,12 +155,10 @@ export const PermissionsSchema = lazySchema(() =>
         ),
       defaultMode: z
         .enum(
-          feature('TRANSCRIPT_CLASSIFIER')
-            ? PERMISSION_MODES
-            : EXTERNAL_PERMISSION_MODES,
+          EXTERNAL_PERMISSION_MODES,
         )
         .optional()
-        .describe('Default permission mode when Claude Code needs access'),
+        .describe('Default permission mode when HuberClaude needs access'),
       disableBypassPermissionsMode: z
         .enum(['disable'])
         .optional()
@@ -172,20 +169,23 @@ export const PermissionsSchema = lazySchema(() =>
         .describe(
           'Allow bypass permissions mode to appear in the mode list without requiring the CLI flag',
         ),
-      ...(feature('TRANSCRIPT_CLASSIFIER')
-        ? {
-            disableAutoMode: z
-              .enum(['disable'])
-              .optional()
-              .describe('Disable auto mode'),
-          }
-        : {}),
+      denyInsteadOfPrompting: z
+        .boolean()
+        .optional()
+        .describe(
+          'Deny any tool call that would otherwise wait on a permission prompt',
+        ),
+      blockWritesOutsideWorkingDirectories: z
+        .boolean()
+        .optional()
+        .describe(
+          'Refuse Write, Edit, and NotebookEdit calls targeting paths outside the working directories, in every permission mode',
+        ),
       additionalDirectories: z
         .array(z.string())
         .optional()
         .describe('Additional directories to include in the permission scope'),
-    })
-    .passthrough(),
+    }),
 )
 
 /**
@@ -346,14 +346,14 @@ export const DeniedMcpServerEntrySchema = lazySchema(() =>
  * - Renaming fields without keeping the old name
  *
  * TO ENSURE BACKWARD COMPATIBILITY:
- * 1. Run: npm run test:file -- test/utils/settings/backward-compatibility.test.ts
+ * 1. Run: npm run test:file -- src/utils/settings/test/backward-compatibility.test.ts
  * 2. If tests fail, you've introduced a breaking change
  * 3. When adding new fields, add a test to BACKWARD_COMPATIBILITY_CONFIGS
  *
  * The settings system handles backward compatibility automatically:
  * - When updating settings, invalid fields are preserved in the file (see settings.ts lines 233-249)
  * - Type coercion via z.coerce (e.g., env vars convert numbers to strings)
- * - .passthrough() preserves unknown fields in permissions object
+ * - z.looseObject() preserves unknown fields in permissions object
  * - Invalid settings are simply not used, but remain in the file to be fixed by the user
  */
 
@@ -371,11 +371,11 @@ export const CUSTOMIZATION_SURFACES = [
 
 export const SettingsSchema = lazySchema(() =>
   z
-    .object({
+    .looseObject({
       $schema: z
         .literal(CLAUDE_CODE_SETTINGS_SCHEMA_URL)
         .optional()
-        .describe('JSON Schema reference for Claude Code settings'),
+        .describe('JSON Schema reference for HuberClaude settings'),
       subscriptionType: z
         .enum(['free', 'pro', 'max', 'team', 'enterprise'])
         .optional()
@@ -386,35 +386,19 @@ export const SettingsSchema = lazySchema(() =>
         .string()
         .optional()
         .describe('Path to a script that outputs authentication values'),
-      awsCredentialExport: z
-        .string()
-        .optional()
-        .describe('Path to a script that exports AWS credentials'),
-      awsAuthRefresh: z
-        .string()
-        .optional()
-        .describe('Path to a script that refreshes AWS authentication'),
-      gcpAuthRefresh: z
-        .string()
-        .optional()
-        .describe(
-          'Command to refresh GCP authentication (e.g., gcloud auth application-default login)',
-        ),
-      // Gated so the SDK generator (which runs without CLAUDE_CODE_ENABLE_XAA)
+      // Gated so the SDK generator (which runs without OPENCLAUDE_ENABLE_XAA)
       // doesn't surface this in GlobalClaudeSettings. Read via getXaaIdpSettings().
-      // .passthrough() on the outer object keeps an existing settings.json key
+      // z.looseObject() on the outer object keeps an existing settings.json key
       // alive across env-var-off sessions — it's just not schema-validated then.
-      ...(isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_XAA)
+      ...(isEnvTruthy(process.env.OPENCLAUDE_ENABLE_XAA)
         ? {
             xaaIdp: z
               .object({
-                issuer: z
-                  .string()
-                  .url()
+                issuer: z.url()
                   .describe('IdP issuer URL for OIDC discovery'),
                 clientId: z
                   .string()
-                  .describe("Claude Code's client_id registered at the IdP"),
+                  .describe("HuberClaude's client_id registered at the IdP"),
                 callbackPort: z
                   .number()
                   .int()
@@ -455,7 +439,7 @@ export const SettingsSchema = lazySchema(() =>
         ),
       env: EnvironmentVariablesSchema()
         .optional()
-        .describe('Environment variables to set for Claude Code sessions'),
+        .describe('Environment variables to set for HuberClaude sessions'),
       // Attribution for commits and PRs
       attribution: z
         .object({
@@ -492,13 +476,25 @@ export const SettingsSchema = lazySchema(() =>
         .describe(
           "Include built-in commit and PR workflow instructions in Claude's system prompt (default: true)",
         ),
+      agentsSkillsEnabled: z
+        .boolean()
+        .optional()
+        .describe(
+          'Load skills read-only from the shared ~/.agents/skills directory, after all HuberClaude skills (default: true). Ignored in project settings.',
+        ),
+      claudeCodeSkillsEnabled: z
+        .boolean()
+        .optional()
+        .describe(
+          'Load skills read-only from Claude Code\'s ~/.claude/skills directory, after all HuberClaude skills (default: false). Ignored in project settings.',
+        ),
       permissions: PermissionsSchema()
         .optional()
         .describe('Tool usage permissions configuration'),
       model: z
         .string()
         .optional()
-        .describe('Override the default model used by Claude Code'),
+        .describe('Override the default model used by HuberClaude'),
       // Enterprise allowlist of models
       availableModels: z
         .array(z.string())
@@ -573,6 +569,32 @@ export const SettingsSchema = lazySchema(() =>
         .describe(
           'Auto-fix configuration: automatically run lint/test after AI file edits ' +
           'and feed errors back for self-repair.',
+        ),
+      todoReminder: z
+        .object({
+          turnsSinceWrite: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .catch(undefined)
+            .describe(
+              'Assistant turns since last TodoWrite/TaskUpdate before showing reminder (default: 10)',
+            ),
+          turnsBetweenReminders: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .catch(undefined)
+            .describe(
+              'Assistant turns between reminders (default: 10)',
+            ),
+        })
+        .optional()
+        .catch(undefined)
+        .describe(
+          'Configuration for todo/task tool usage reminders',
         ),
       worktree: z
         .preprocess((val: unknown) => {
@@ -711,6 +733,20 @@ export const SettingsSchema = lazySchema(() =>
           type: z.literal('command'),
           command: z.string(),
           padding: z.number().optional(),
+          refreshInterval: z
+            .number()
+            .int()
+            .min(MIN_STATUS_LINE_REFRESH_INTERVAL_SECONDS)
+            .max(MAX_STATUS_LINE_REFRESH_INTERVAL_SECONDS)
+            .optional()
+            // Invalid values degrade to "absent" instead of failing the whole
+            // settings file — same pattern as strictPluginOnlyCustomization.
+            .catch(undefined)
+            .describe(
+              `Re-run the status line command every N seconds while the session is idle ` +
+                `(integer, ${MIN_STATUS_LINE_REFRESH_INTERVAL_SECONDS}-${MAX_STATUS_LINE_REFRESH_INTERVAL_SECONDS}). ` +
+                'Omit to refresh on session events only. Invalid values are ignored.',
+            ),
         })
         .optional()
         .describe('Custom status line display configuration'),
@@ -876,9 +912,7 @@ export const SettingsSchema = lazySchema(() =>
               .string()
               .optional()
               .describe('Actual model name to send to the API. Defaults to the surrounding agentModels key.'),
-            base_url: z
-              .string()
-              .url()
+            base_url: z.url()
               .optional()
               .describe('OpenAI-compatible API endpoint (must be https:// or http://). Omit together with api_key to reuse the current provider (model-only route).'),
             api_key: z
@@ -951,7 +985,7 @@ export const SettingsSchema = lazySchema(() =>
           'Per-model overrides for context window and max output tokens. ' +
             'Used for OpenAI-compatible models whose limits are not in the built-in catalog. ' +
             'Keys are matched against the model name (exact match preferred, then prefix). ' +
-            'CLAUDE_CODE_OPENAI_CONTEXT_WINDOWS / CLAUDE_CODE_OPENAI_MAX_OUTPUT_TOKENS env vars take precedence. ' +
+            'OPENCLAUDE_OPENAI_CONTEXT_WINDOWS / OPENCLAUDE_OPENAI_MAX_OUTPUT_TOKENS env vars take precedence. ' +
             'Example: { "qwen3.6-plus": { "contextWindow": 1048576, "maxOutputTokens": 32768 } }',
         ),
       modelPricing: ModelPricingSchema.optional()
@@ -1057,16 +1091,6 @@ export const SettingsSchema = lazySchema(() =>
         .enum(['latest', 'stable'])
         .optional()
         .describe('Release channel for auto-updates (latest or stable)'),
-      ...(feature('LODESTONE')
-        ? {
-            disableDeepLinkRegistration: z
-              .enum(['disable'])
-              .optional()
-              .describe(
-                'Prevent claude-cli:// protocol handler registration with the OS',
-              ),
-          }
-        : {}),
       minimumVersion: z
         .string()
         .optional()
@@ -1080,70 +1104,13 @@ export const SettingsSchema = lazySchema(() =>
           'Custom directory for plan files, relative to project root. ' +
             'If not set, defaults to ~/.openclaude/plans/',
         ),
-      ...(process.env.USER_TYPE === 'ant'
-        ? {
-            classifierPermissionsEnabled: z
-              .boolean()
-              .optional()
-              .describe(
-                'Enable AI-based classification for Bash(prompt:...) permission rules',
-              ),
-          }
-        : {}),
-      ...(feature('PROACTIVE') || feature('KAIROS')
-        ? {
-            minSleepDurationMs: z
-              .number()
-              .nonnegative()
-              .int()
-              .optional()
-              .describe(
-                'Minimum duration in milliseconds that the Sleep tool must sleep for. ' +
-                  'Useful for throttling proactive tick frequency.',
-              ),
-            maxSleepDurationMs: z
-              .number()
-              .int()
-              .min(-1)
-              .optional()
-              .describe(
-                'Maximum duration in milliseconds that the Sleep tool can sleep for. ' +
-                  'Set to -1 for indefinite sleep (waits for user input). ' +
-                  'Useful for limiting idle time in remote/managed environments.',
-              ),
-          }
-        : {}),
-      ...(feature('VOICE_MODE')
-        ? {
-            voiceEnabled: z
-              .boolean()
-              .optional()
-              .describe('Enable voice mode (hold-to-talk dictation)'),
-          }
-        : {}),
-      ...(feature('KAIROS')
-        ? {
-            assistant: z
-              .boolean()
-              .optional()
-              .describe(
-                'Start Claude in assistant mode (custom system prompt, brief view, scheduled check-in skills)',
-              ),
-            assistantName: z
-              .string()
-              .optional()
-              .describe(
-                'Display name for the assistant, shown in the claude.ai session list',
-              ),
-          }
-        : {}),
       // Teams/Enterprise opt-IN for channel notifications. Default OFF.
       // MCP servers that declare the claude/channel capability can push
       // inbound messages into the conversation; for managed orgs this only
       // works when explicitly enabled. Which servers can connect at all is
       // still governed by allowedMcpServers/deniedMcpServers. Not
       // feature-spread: KAIROS_CHANNELS is external:true, and the spread
-      // wrecks type inference for allowedChannelPlugins (the .passthrough()
+      // wrecks type inference for allowedChannelPlugins (the z.looseObject()
       // catch-all gives {} instead of the array type).
       channelsEnabled: z
         .boolean()
@@ -1171,16 +1138,6 @@ export const SettingsSchema = lazySchema(() =>
             'plugins may push inbound messages. Undefined falls back to the default. ' +
             'Requires channelsEnabled: true.',
         ),
-      ...(feature('KAIROS') || feature('KAIROS_BRIEF')
-        ? {
-            defaultView: z
-              .enum(['chat', 'transcript'])
-              .optional()
-              .describe(
-                'Default transcript view: chat (SendUserMessage checkpoints only) or transcript (full)',
-              ),
-          }
-        : {}),
       prefersReducedMotion: z
         .boolean()
         .optional()
@@ -1224,7 +1181,7 @@ export const SettingsSchema = lazySchema(() =>
             .boolean()
             .optional()
             .describe(
-              'When true, opt in to the generated OpenClaude footer for PR descriptions. When false in any settings source, generated PR attribution is blocked.',
+              'When true, opt in to the generated HuberClaude footer for PR descriptions. When false in any settings source, generated PR attribution is blocked.',
             ),
           forbiddenCommitMessagePatterns: z
             .array(z.string())
@@ -1267,47 +1224,6 @@ export const SettingsSchema = lazySchema(() =>
         .describe(
           'Whether the user has accepted the full access mode dialog',
         ),
-      ...(feature('TRANSCRIPT_CLASSIFIER')
-        ? {
-            skipAutoPermissionPrompt: z
-              .boolean()
-              .optional()
-              .describe(
-                'Whether the user has accepted the auto mode opt-in dialog',
-              ),
-            useAutoModeDuringPlan: z
-              .boolean()
-              .optional()
-              .describe(
-                'Whether plan mode uses auto mode semantics when auto mode is available (default: true)',
-              ),
-            autoMode: z
-              .object({
-                allow: z
-                  .array(z.string())
-                  .optional()
-                  .describe('Rules for the auto mode classifier allow section'),
-                soft_deny: z
-                  .array(z.string())
-                  .optional()
-                  .describe('Rules for the auto mode classifier deny section'),
-                ...(process.env.USER_TYPE === 'ant'
-                  ? {
-                      // Back-compat alias for ant users; external users use soft_deny
-                      deny: z.array(z.string()).optional(),
-                    }
-                  : {}),
-                environment: z
-                  .array(z.string())
-                  .optional()
-                  .describe(
-                    'Entries for the auto mode classifier environment section',
-                  ),
-              })
-              .optional()
-              .describe('Auto mode classifier prompt customization'),
-          }
-        : {}),
       disableAutoMode: z
         .enum(['disable'])
         .optional()
@@ -1370,8 +1286,7 @@ export const SettingsSchema = lazySchema(() =>
             'Useful for enterprise administrators to add organization-specific context ' +
             '(e.g., "All plugins from our internal marketplace are vetted and approved.").',
         ),
-    })
-    .passthrough(),
+    }),
 )
 
 /**
@@ -1383,6 +1298,7 @@ export type PluginHookMatcher = {
   hooks: HookCommand[]
   pluginRoot: string
   pluginName: string
+  pluginOptionDefaults?: PluginOptionValues
   pluginId: string // format: "pluginName@marketplaceName"
 }
 

@@ -2,7 +2,7 @@ import { c as _c } from "react-compiler-runtime";
 import * as React from 'react';
 import { useExitOnCtrlCDWithKeybindings } from 'src/hooks/useExitOnCtrlCDWithKeybindings.js';
 import { useShortcutDisplay } from 'src/keybindings/useShortcutDisplay.js';
-import { builtInCommandNames, type Command, type CommandResultDisplay, INTERNAL_ONLY_COMMANDS } from '../../commands.js';
+import { builtInCommandNames } from '../../commands.js';
 import { useIsInsideModal } from '../../context/modalContext.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 import { Box, Link, Text } from '../../ink.js';
@@ -12,12 +12,6 @@ import { Pane } from '../design-system/Pane.js';
 import { Tab, Tabs } from '../design-system/Tabs.js';
 import { Commands } from './Commands.js';
 import { General } from './General.js';
-type Props = {
-  onClose: (result?: string, options?: {
-    display?: CommandResultDisplay;
-  }) => void;
-  commands: Command[];
-};
 export function HelpV2(t0) {
   const $ = _c(44);
   const {
@@ -112,20 +106,6 @@ export function HelpV2(t0) {
       t6 = $[25];
     }
     tabs.push(t6);
-    if (false && antOnlyCommands.length > 0) {
-    let t7;
-      if ($[26] !== antOnlyCommands || $[27] !== close || $[28] !== columns || $[29] !== maxHeight) {
-        t7 = <Tab key="internal-only" title="[internal-only]"><Commands commands={antOnlyCommands} maxHeight={maxHeight} columns={columns} title="Browse internal-only commands:" onCancel={close} /></Tab>;
-        $[26] = antOnlyCommands;
-        $[27] = close;
-        $[28] = columns;
-        $[29] = maxHeight;
-        $[30] = t7;
-      } else {
-        t7 = $[30];
-      }
-      tabs.push(t7);
-    }
     $[9] = antOnlyCommands;
     $[10] = builtinCommands;
     $[11] = close;
@@ -140,7 +120,7 @@ export function HelpV2(t0) {
   const publicBuildVersion = getPublicBuildVersion();
   let t6;
   if ($[31] !== publicBuildVersion || $[32] !== tabs) {
-    t6 = <Tabs title={false ? "/help" : `OpenClaude v${publicBuildVersion}`} color="professionalBlue" defaultTab="general">{tabs}</Tabs>;
+    t6 = <Tabs title={`HuberClaude v${publicBuildVersion}`} color="professionalBlue" defaultTab="general">{tabs}</Tabs>;
     $[31] = publicBuildVersion;
     $[32] = tabs;
     $[33] = t6;
@@ -149,7 +129,7 @@ export function HelpV2(t0) {
   }
   let t7;
   if ($[34] === Symbol.for("react.memo_cache_sentinel")) {
-    t7 = <Box marginTop={1}><Text>For more help:{" "}<Link url="https://github.com/Gitlawb/openclaude" /></Text></Box>;
+    t7 = <Box marginTop={1}><Text>For more help:{" "}<Link url="https://github.com/Leandrodasilvahuber/huberclaude" /></Text></Box>;
     $[34] = t7;
   } else {
     t7 = $[34];

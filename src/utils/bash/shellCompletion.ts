@@ -5,7 +5,6 @@ import {
   tryParseShellCommand,
 } from '../bash/shellQuote.js'
 import { logForDebugging } from '../debug.js'
-import { getShellType } from '../localInstaller.js'
 import * as Shell from '../Shell.js'
 
 // Constants
@@ -256,4 +255,12 @@ export async function getShellCompletions(
     logForDebugging(`Shell completion failed: ${error}`)
     return [] // Silent fail
   }
+}
+
+function getShellType(): string {
+  const shellPath = process.env.SHELL || ''
+  if (shellPath.includes('zsh')) return 'zsh'
+  if (shellPath.includes('bash')) return 'bash'
+  if (shellPath.includes('fish')) return 'fish'
+  return 'unknown'
 }

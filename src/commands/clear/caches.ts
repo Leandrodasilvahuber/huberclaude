@@ -1,8 +1,3 @@
-/**
- * Session cache clearing utilities.
- * This module is imported at startup by main.tsx, so keep imports minimal.
- */
-import { feature } from 'bun:bundle'
 import {
   clearInvokedSkills,
   setLastEmittedDate,
@@ -19,7 +14,6 @@ import { clearFileSuggestionCaches } from '../../hooks/fileSuggestions.js'
 import { clearAllPendingCallbacks } from '../../hooks/useSwarmPermissionPoller.js'
 import { clearAllDumpState } from '../../services/api/dumpPrompts.js'
 import { resetPromptCacheBreakDetection } from '../../services/api/promptCacheBreakDetection.js'
-import { clearAllSessions } from '../../services/api/sessionIngress.js'
 import { runPostCompactCleanup } from '../../services/compact/postCompactCleanup.js'
 import { resetAllLSPDiagnosticState } from '../../services/lsp/LSPDiagnosticRegistry.js'
 import { clearTrackedMagicDocs } from '../../services/MagicDocs/magicDocs.js'
@@ -87,33 +81,8 @@ export function clearSessionCaches(
   // Clear stored image paths cache
   clearStoredImagePaths()
 
-  // Clear all session ingress caches (lastUuidMap, sequentialAppendBySession)
-  clearAllSessions()
   // Clear swarm permission pending callbacks
   if (!hasPreserved) clearAllPendingCallbacks()
-
-  // Clear tungsten session usage tracking
-  if (process.env.USER_TYPE === 'ant') {
-    void import('../../tools/TungstenTool/TungstenTool.js').then(mod => {
-      // TungstenTool.ts is currently a stub module — these helpers may be
-      // absent, so call them only if present.
-      const tungsten = mod as Partial<
-        Record<
-          'clearSessionsWithTungstenUsage' | 'resetInitializationState',
-          () => void
-        >
-      >
-      tungsten.clearSessionsWithTungstenUsage?.()
-      tungsten.resetInitializationState?.()
-    })
-  }
-  // Clear attribution caches (file content cache, pending bash states)
-  // Dynamic import to preserve dead code elimination for COMMIT_ATTRIBUTION feature flag
-  if (feature('COMMIT_ATTRIBUTION')) {
-    void import('../../utils/attributionHooks.js').then(
-      ({ clearAttributionCaches }) => clearAttributionCaches(),
-    )
-  }
   // Clear repository detection caches
   clearRepositoryCaches()
   // Clear bash command prefix caches (Haiku-extracted prefixes)

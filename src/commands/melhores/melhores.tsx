@@ -7,24 +7,19 @@ import { useSetAppState } from '../../state/AppState.js'
 import { readMelhores, type MelhorModelo } from '../../utils/freeModels.js'
 import {
   applyOpenRouterConfigToEnv,
-  getActiveProviderId,
-  resolveProviderApiKey,
-  saveProviderSettings,
-  setActiveProvider,
+  getOpenRouterConfig,
+  resolveOpenRouterApiKey,
+  saveOpenRouterConfig,
 } from '../../utils/openclaudeConfig.js'
 import type { LocalJSXCommandCall } from '../../types/command.js'
 import type { OnDone } from '../model/model.js'
 
-/**
- * Salva o modelo no provedor antes de ativá-lo, para que
- * applyOpenRouterConfigToEnv() aponte OPENAI_MODEL para ele.
- */
+/** Salva o modelo e aponta OPENAI_MODEL para ele. */
 export function switchToMelhor(item: MelhorModelo): void {
-  if (!resolveProviderApiKey(item.provider)) {
-    throw new Error(`sem chave para ${item.label}; configure com /provedor ${item.provider}`)
+  if (!resolveOpenRouterApiKey()) {
+    throw new Error('sem chave do OpenRouter; configure com /login')
   }
-  saveProviderSettings(item.provider, { model: item.model })
-  setActiveProvider(item.provider)
+  saveOpenRouterConfig({ model: item.model })
   applyOpenRouterConfigToEnv()
 }
 
@@ -38,7 +33,7 @@ function MelhorFlow({
   onChangeAPIKey: () => void
 }): React.ReactNode {
   const setAppState = useSetAppState()
-  const current = getActiveProviderId()
+  const current = getOpenRouterConfig().model
   const cancel = () => onDone('Modelo mantido', { display: 'system' })
 
   const select = (item: MelhorModelo) => {
@@ -56,7 +51,7 @@ function MelhorFlow({
       mainLoopModelForSession: null,
     }))
     onChangeAPIKey()
-    onDone(`Modelo: ${chalk.bold(item.model)} · provedor ${chalk.bold(item.label)}.`)
+    onDone(`Modelo: ${chalk.bold(item.model)}.`)
   }
 
   return (
@@ -67,9 +62,9 @@ function MelhorFlow({
           defaultValue={0}
           options={lista.map((item, i) => ({
             value: i,
-            label: `${item.model} · ${item.label}`,
+            label: item.model,
             description:
-              item.provider === current ? 'provedor atual' : 'muda o provedor e o modelo',
+              item.model === current ? 'modelo atual' : '',
           }))}
           onChange={index => select(lista[index]!)}
           onCancel={cancel}

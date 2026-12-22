@@ -6,7 +6,6 @@ import { isAbsolute, resolve } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import {
   getOriginalCwd,
-  getSessionId,
   setCwdState,
 } from '../bootstrap/state.js'
 import { generateTaskId } from '../Task.js'
@@ -72,7 +71,7 @@ function isExecutable(shellPath: string): boolean {
  */
 export async function findSuitableShell(): Promise<string> {
   // Check for explicit shell override first
-  const shellOverride = process.env.CLAUDE_CODE_SHELL
+  const shellOverride = process.env.OPENCLAUDE_SHELL
   if (shellOverride) {
     // Validate it's a supported shell type
     const isSupported =
@@ -83,7 +82,7 @@ export async function findSuitableShell(): Promise<string> {
     } else {
       // Note, if we ever want to add support for new shells here we'll need to update or Bash tool parsing to account for this
       logForDebugging(
-        `CLAUDE_CODE_SHELL="${shellOverride}" is not a valid bash/zsh path, falling back to detection`,
+        `OPENCLAUDE_SHELL="${shellOverride}" is not a valid bash/zsh path, falling back to detection`,
       )
     }
   }
@@ -352,11 +351,6 @@ export async function exec(
         GIT_EDITOR: 'true',
         CLAUDECODE: '1',
         ...envOverrides,
-        ...(process.env.USER_TYPE === 'ant'
-          ? {
-              CLAUDE_CODE_SESSION_ID: getSessionId(),
-            }
-          : {}),
       },
       cwd,
       stdio: usePipeMode

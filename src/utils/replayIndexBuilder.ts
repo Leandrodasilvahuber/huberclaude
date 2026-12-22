@@ -4,7 +4,6 @@ import type {
   ReplaySummary,
   ReplayRetryStep,
   ReplayToolStep,
-  ReplayUserStep,
 } from 'src/types/logs.js'
 import { stableStringify } from './stableStringify.js'
 

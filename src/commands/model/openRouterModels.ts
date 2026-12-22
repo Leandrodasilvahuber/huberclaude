@@ -1,8 +1,9 @@
 import { createCombinedAbortSignal } from '../../utils/combinedAbortSignal.js'
 import {
-  getActiveProvider,
-  getActiveProviderBaseUrl,
-  resolveActiveProviderApiKey,
+  DEFAULT_OPENROUTER_BASE_URL,
+  getOpenRouterConfig,
+  OPENROUTER_LABEL,
+  resolveOpenRouterApiKey,
 } from '../../utils/openclaudeConfig.js'
 
 export type OpenRouterModel = {
@@ -13,8 +14,6 @@ export type OpenRouterModel = {
   promptPrice: number | null
   /** USD per 1M completion tokens, null when unknown. */
   completionPrice: number | null
-  /** Replaces the price cells when the provider reports no per-model pricing. */
-  priceLabel?: string
 }
 
 const FETCH_TIMEOUT_MS = 15_000
@@ -29,7 +28,6 @@ function toPerMillion(value: unknown): number | null {
 
 export function parseOpenRouterModels(
   payload: unknown,
-  priceLabel?: string,
 ): OpenRouterModel[] {
   const data =
     payload && typeof payload === 'object' && 'data' in payload
@@ -59,42 +57,14 @@ export function parseOpenRouterModels(
       contextLength,
       promptPrice: toPerMillion(pricing.prompt),
       completionPrice: toPerMillion(pricing.completion),
-      ...(priceLabel && pricing.prompt === undefined ? { priceLabel } : {}),
     })
   }
   return models.sort((a, b) => a.id.localeCompare(b.id))
 }
 
-export const FREE_PRICE_LABEL = 'grátis'
-
-/**
- * Labels the provider's known free models "grátis", adds the ones its /models
- * omits and lists them first (the rest keep their order).
- */
-export function markFreeModels(
-  models: readonly OpenRouterModel[],
-  freeModels: readonly string[] | undefined,
-): OpenRouterModel[] {
-  if (!freeModels?.length) return [...models]
-  const free = new Set(freeModels)
-  const byId = new Map(models.map(model => [model.id, model]))
-  const freeRows = freeModels.map(id => ({
-    ...(byId.get(id) ?? {
-      id,
-      name: id,
-      contextLength: null,
-      promptPrice: null,
-      completionPrice: null,
-    }),
-    priceLabel: FREE_PRICE_LABEL,
-  }))
-  return [...freeRows, ...models.filter(model => !free.has(model.id))]
-}
-
 export async function fetchOpenRouterModels(): Promise<OpenRouterModel[]> {
-  const provider = getActiveProvider()
-  const baseUrl = getActiveProviderBaseUrl()
-  const apiKey = resolveActiveProviderApiKey()
+  const baseUrl = (getOpenRouterConfig().baseUrl?.trim() || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, '')
+  const apiKey = resolveOpenRouterApiKey()
 
   const { signal, cleanup } = createCombinedAbortSignal(undefined, {
     timeoutMs: FETCH_TIMEOUT_MS,
@@ -105,12 +75,9 @@ export async function fetchOpenRouterModels(): Promise<OpenRouterModel[]> {
       signal,
     })
     if (!response.ok) {
-      throw new Error(`${provider.label} returned HTTP ${response.status}`)
+      throw new Error(`${OPENROUTER_LABEL} returned HTTP ${response.status}`)
     }
-    return markFreeModels(
-      parseOpenRouterModels(await response.json(), provider.priceLabel),
-      provider.freeModels,
-    )
+    return parseOpenRouterModels(await response.json())
   } finally {
     cleanup()
   }
@@ -128,7 +95,6 @@ function formatPrice(value: number | null): string {
 
 /** e.g. "$0.15/$0.60 per 1M" or "free". */
 export function formatOpenRouterPrice(model: OpenRouterModel): string {
-  if (model.priceLabel) return model.priceLabel
   if (isFreeOpenRouterModel(model)) return 'free'
   return `$${formatPrice(model.promptPrice)}/$${formatPrice(model.completionPrice)} per 1M`
 }
@@ -156,9 +122,7 @@ export function formatOpenRouterModelColumns(model: OpenRouterModel): {
 } {
   const free = isFreeOpenRouterModel(model)
   const price = (value: number | null) =>
-    (model.priceLabel
-      ? model.priceLabel
-      : free ? 'free' : value === null ? '?' : `$${formatPrice(value)}`).padStart(
+    (free ? 'free' : value === null ? '?' : `$${formatPrice(value)}`).padStart(
       MODEL_COLUMN_WIDTHS.price,
     )
   return {
@@ -188,10 +152,9 @@ export function filterOpenRouterModels(
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (terms.length === 0) return [...models]
   return models.filter(model => {
-    const free =
-      isFreeOpenRouterModel(model) || model.priceLabel === FREE_PRICE_LABEL
+    const free = isFreeOpenRouterModel(model)
     const haystack =
-      `${model.id} ${model.name} ${model.priceLabel ?? ''}${free ? ' free' : ''}`.toLowerCase()
+      `${model.id} ${model.name}${free ? ' free' : ''}`.toLowerCase()
     return terms.every(term => haystack.includes(term))
   })
 }

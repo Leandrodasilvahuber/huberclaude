@@ -9,20 +9,24 @@ import {
   consumePostCompaction,
   getIsNonInteractiveSession,
   getLastApiCompletionTimestamp,
+  getSessionId,
   getTeleportedSessionInfo,
   markFirstTeleportMessageLogged,
   setLastApiCompletionTimestamp,
 } from 'src/bootstrap/state.js'
 import type { QueryChainTracking } from 'src/Tool.js'
-import { isConnectorTextBlock } from 'src/types/connectorText.js'
 import type { AssistantMessage } from 'src/types/message.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import type { EffortLevel } from 'src/utils/effort.js'
 import { logError } from 'src/utils/log.js'
-import { getAPIProviderForStatsig } from 'src/utils/model/providers.js'
+import {
+  getAPIProvider,
+  getAPIProviderForStatsig,
+} from 'src/utils/model/providers.js'
+import { isTelemetryEnabled, logOTelEvent } from 'src/utils/telemetry/events.js'
 import type { PermissionMode } from 'src/utils/permissions/PermissionMode.js'
 import { hasPrintFlag } from 'src/utils/printFlag.js'
-import { redactSensitiveInfo, redactUrlForDisplay } from 'src/utils/redaction.js'
+import { redactSensitiveInfo } from 'src/utils/redaction.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
 import type { NonNullableUsage } from '../../entrypoints/sdk/sdkUtilityTypes.js'
 import { consumeInvokingRequestId } from '../../utils/agentContext.js'
@@ -47,116 +51,6 @@ function getErrorMessage(error: unknown): string {
     if (body?.error?.message) return body.error.message
   }
   return error instanceof Error ? error.message : String(error)
-}
-
-type KnownGateway =
-  | 'litellm'
-  | 'helicone'
-  | 'portkey'
-  | 'cloudflare-ai-gateway'
-  | 'kong'
-  | 'braintrust'
-  | 'databricks'
-
-// Gateway fingerprints for detecting AI gateways from response headers
-const GATEWAY_FINGERPRINTS: Partial<
-  Record<KnownGateway, { prefixes: string[] }>
-> = {
-  // https://docs.litellm.ai/docs/proxy/response_headers
-  litellm: {
-    prefixes: ['x-litellm-'],
-  },
-  // https://docs.helicone.ai/helicone-headers/header-directory
-  helicone: {
-    prefixes: ['helicone-'],
-  },
-  // https://portkey.ai/docs/api-reference/response-schema
-  portkey: {
-    prefixes: ['x-portkey-'],
-  },
-  // https://developers.cloudflare.com/ai-gateway/evaluations/add-human-feedback-api/
-  'cloudflare-ai-gateway': {
-    prefixes: ['cf-aig-'],
-  },
-  // https://developer.konghq.com/ai-gateway/ — X-Kong-Upstream-Latency, X-Kong-Proxy-Latency
-  kong: {
-    prefixes: ['x-kong-'],
-  },
-  // https://www.braintrust.dev/docs/guides/proxy — x-bt-used-endpoint, x-bt-cached
-  braintrust: {
-    prefixes: ['x-bt-'],
-  },
-}
-
-// Gateways that use provider-owned domains (not self-hosted), so the
-// ANTHROPIC_BASE_URL hostname is a reliable signal even without a
-// distinctive response header.
-const GATEWAY_HOST_SUFFIXES: Partial<Record<KnownGateway, string[]>> = {
-  // https://docs.databricks.com/aws/en/ai-gateway/
-  databricks: [
-    '.cloud.databricks.com',
-    '.azuredatabricks.net',
-    '.gcp.databricks.com',
-  ],
-}
-
-function detectGateway({
-  headers,
-  baseUrl,
-}: {
-  headers?: globalThis.Headers
-  baseUrl?: string
-}): KnownGateway | undefined {
-  if (headers) {
-    // Header names are already lowercase from the Headers API
-    const headerNames: string[] = []
-    headers.forEach((_, key) => headerNames.push(key))
-    for (const [gw, { prefixes }] of Object.entries(GATEWAY_FINGERPRINTS)) {
-      if (prefixes.some(p => headerNames.some(h => h.startsWith(p)))) {
-        return gw as KnownGateway
-      }
-    }
-  }
-
-  if (baseUrl) {
-    try {
-      const host = new URL(baseUrl).hostname.toLowerCase()
-      for (const [gw, suffixes] of Object.entries(GATEWAY_HOST_SUFFIXES)) {
-        if (suffixes.some(s => host.endsWith(s))) {
-          return gw as KnownGateway
-        }
-      }
-    } catch {
-      // malformed URL — ignore
-    }
-  }
-
-  return undefined
-}
-
-function getAnthropicEnvMetadata() {
-  return {
-    ...(process.env.ANTHROPIC_BASE_URL
-      ? {
-          baseUrl: redactUrlForDisplay(
-            process.env
-              .ANTHROPIC_BASE_URL as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-          ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        }
-      : {}),
-    ...(process.env.ANTHROPIC_MODEL
-      ? {
-          envModel: process.env
-            .ANTHROPIC_MODEL as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        }
-      : {}),
-    ...(process.env.ANTHROPIC_SMALL_FAST_MODEL
-      ? {
-          envSmallFastModel: process.env
-            .ANTHROPIC_SMALL_FAST_MODEL as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        }
-      : {}),
-  }
 }
 
 function getBuildAgeMinutes(): number | undefined {
@@ -226,7 +120,6 @@ export function logAPIQuery({
             previousRequestId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         }
       : {}),
-    ...getAnthropicEnvMetadata(),
   })
 }
 
@@ -266,12 +159,6 @@ export function logAPIError({
   fastMode?: boolean
   previousRequestId?: string | null
 }): void {
-  const gateway = detectGateway({
-    headers:
-      error instanceof APIError && error.headers ? error.headers : headers,
-    baseUrl: process.env.ANTHROPIC_BASE_URL,
-  })
-
   const errStr = redactSensitiveInfo(getErrorMessage(error))
   const status = error instanceof APIError ? String(error.status) : undefined
   const errorType = classifyAPIError(error)
@@ -330,12 +217,6 @@ export function logAPIError({
             promptCategory as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         }
       : {}),
-    ...(gateway
-      ? {
-          gateway:
-            gateway as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        }
-      : {}),
     ...(queryTracking
       ? {
           queryChainId:
@@ -356,7 +237,19 @@ export function logAPIError({
             previousRequestId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         }
       : {}),
-    ...getAnthropicEnvMetadata(),
+  })
+
+  if (isTelemetryEnabled()) void logOTelEvent('api_error', {
+    'gen_ai.provider.name': getAPIProvider(),
+    'gen_ai.request.model': model,
+    'gen_ai.response.id': requestId ?? undefined,
+    'gen_ai.conversation.id': queryTracking?.chainId ?? getSessionId(),
+    'error.type': errorType,
+    status,
+    duration_ms: durationMs,
+    duration_ms_including_retries: durationMsIncludingRetries,
+    attempt,
+    query_source: querySource,
   })
 
 
@@ -388,7 +281,6 @@ function logAPISuccess({
   costUSD,
   didFallBackToNonStreaming,
   querySource,
-  gateway,
   queryTracking,
   permissionMode,
   globalCacheStrategy,
@@ -414,7 +306,6 @@ function logAPISuccess({
   costUSD: number
   didFallBackToNonStreaming: boolean
   querySource: string
-  gateway?: KnownGateway
   queryTracking?: QueryChainTracking
   permissionMode?: PermissionMode
   globalCacheStrategy?: GlobalCacheStrategy
@@ -485,12 +376,6 @@ function logAPISuccess({
     isTTY: process.stdout.isTTY ?? false,
     querySource:
       querySource as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-    ...(gateway
-      ? {
-          gateway:
-            gateway as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        }
-      : {}),
     ...(queryTracking
       ? {
           queryChainId:
@@ -548,8 +433,27 @@ function logAPISuccess({
         }
       : {}),
     ...(isPostCompaction ? { isPostCompaction } : {}),
-    ...getAnthropicEnvMetadata(),
     timeSinceLastApiCallMs,
+  })
+
+  if (isTelemetryEnabled()) void logOTelEvent('api_request', {
+    'gen_ai.provider.name': getAPIProvider(),
+    'gen_ai.request.model': model,
+    'gen_ai.response.id': requestId ?? undefined,
+    'gen_ai.conversation.id': queryTracking?.chainId ?? getSessionId(),
+    'gen_ai.usage.input_tokens': usage.input_tokens,
+    'gen_ai.usage.output_tokens': usage.output_tokens,
+    'gen_ai.usage.cache_read_input_tokens':
+      usage.cache_read_input_tokens ?? undefined,
+    'gen_ai.usage.cache_creation_input_tokens':
+      usage.cache_creation_input_tokens ?? undefined,
+    duration_ms: durationMs,
+    duration_ms_including_retries: durationMsIncludingRetries,
+    ttft_ms: ttftMs ?? undefined,
+    attempt,
+    stop_reason: stopReason ?? undefined,
+    cost_usd: costUSD,
+    query_source: querySource,
   })
 
   setLastApiCompletionTimestamp(now)
@@ -611,11 +515,6 @@ export function logAPISuccessAndDuration({
   previousRequestId?: string | null
   betas?: string[]
 }): void {
-  const gateway = detectGateway({
-    headers,
-    baseUrl: process.env.ANTHROPIC_BASE_URL,
-  })
-
   let textContentLength: number | undefined
   let thinkingContentLength: number | undefined
   let toolUseContentLengths: Record<string, number> | undefined
@@ -632,8 +531,6 @@ export function logAPISuccessAndDuration({
       for (const block of msg.message.content) {
         if (block.type === 'text') {
           textLen += block.text.length
-        } else if (feature('CONNECTOR_TEXT') && isConnectorTextBlock(block)) {
-          connectorCount++
         } else if (block.type === 'thinking') {
           thinkingLen += block.thinking.length
         } else if (
@@ -675,8 +572,7 @@ export function logAPISuccessAndDuration({
     costUSD,
     didFallBackToNonStreaming,
     querySource,
-    gateway,
-    queryTracking,
+      queryTracking,
     permissionMode,
     globalCacheStrategy,
     textContentLength,

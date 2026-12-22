@@ -11,13 +11,11 @@ import { isEssentialTrafficOnly } from './privacyLevel.js'
 import { gt } from './semver.js'
 import {
   normalizePublicVersion,
-  OPENCLAUDE_RELEASES_URL,
+  RELEASES_API_URL,
   publicBuildVersion,
 } from './version.js'
 
 const MAX_RELEASE_NOTES_SHOWN = 5
-const RELEASES_API_URL =
-  'https://api.github.com/repos/Gitlawb/openclaude/releases?per_page=10'
 const SECTION_HEADER_PREFIX = '__section__:'
 
 type GitHubRelease = {
@@ -28,7 +26,7 @@ type GitHubRelease = {
 }
 
 /**
- * We fetch OpenClaude release notes from GitHub instead of bundling them with
+ * We fetch HuberClaude release notes from GitHub instead of bundling them with
  * the build.
  *
  * This is necessary because Ink's static rendering makes it difficult to
@@ -41,7 +39,6 @@ type GitHubRelease = {
  * 2. We fetch GitHub release notes in the background and store them in config
  * 3. Next startup, the cached release notes are available immediately
  */
-export const RELEASES_URL = OPENCLAUDE_RELEASES_URL
 
 /**
  * Get the path for the cached changelog file.
@@ -172,10 +169,10 @@ export function getReleaseNotesForVersionFromReleases(
 }
 
 async function fetchGitHubReleases(): Promise<GitHubRelease[]> {
-  const response = await axios.get<GitHubRelease[]>(RELEASES_API_URL, {
+  const response = await axios.get<GitHubRelease[]>(`${RELEASES_API_URL}?per_page=10`, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'openclaude',
+      'User-Agent': 'huberclaude',
     },
   })
 
@@ -391,7 +388,7 @@ export function getRecentReleaseNotes(
     const baseCurrentVersion = coerce(currentVersion)
     let basePreviousVersion = previousVersion ? coerce(previousVersion) : null
 
-    // Older OpenClaude builds stored the internal compatibility version
+    // Older HuberClaude builds stored the internal compatibility version
     // (e.g. 99.0.0) as the "seen" marker. Treat that as unseen so users
     // can start receiving release notes keyed to the public version.
     if (
@@ -538,22 +535,6 @@ export async function checkForReleaseNotes(
   lastSeenVersion: string | null | undefined,
   currentVersion: string = publicBuildVersion,
 ): Promise<{ hasReleaseNotes: boolean; releaseNotes: string[] }> {
-  // For Ant builds, use VERSION_CHANGELOG bundled at build time
-  if (process.env.USER_TYPE === 'ant') {
-    const changelog = MACRO.VERSION_CHANGELOG
-    if (changelog) {
-      const commits = changelog.trim().split('\n').filter(Boolean)
-      return {
-        hasReleaseNotes: commits.length > 0,
-        releaseNotes: commits,
-      }
-    }
-    return {
-      hasReleaseNotes: false,
-      releaseNotes: [],
-    }
-  }
-
   // Ensure the in-memory cache is populated for subsequent sync reads
   const cachedChangelog = await getStoredChangelog()
 
@@ -586,22 +567,6 @@ export function checkForReleaseNotesSync(
   lastSeenVersion: string | null | undefined,
   currentVersion: string = publicBuildVersion,
 ): { hasReleaseNotes: boolean; releaseNotes: string[] } {
-  // For Ant builds, use VERSION_CHANGELOG bundled at build time
-  if (process.env.USER_TYPE === 'ant') {
-    const changelog = MACRO.VERSION_CHANGELOG
-    if (changelog) {
-      const commits = changelog.trim().split('\n').filter(Boolean)
-      return {
-        hasReleaseNotes: commits.length > 0,
-        releaseNotes: commits,
-      }
-    }
-    return {
-      hasReleaseNotes: false,
-      releaseNotes: [],
-    }
-  }
-
   const releaseNotes = getRecentReleaseNotes(currentVersion, lastSeenVersion)
   return {
     hasReleaseNotes: releaseNotes.length > 0,

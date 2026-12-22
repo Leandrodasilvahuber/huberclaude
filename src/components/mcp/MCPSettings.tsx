@@ -1,8 +1,8 @@
 import { c as _c } from "react-compiler-runtime";
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect } from 'react';
 import type { CommandResultDisplay } from '../../commands.js';
 import { ClaudeAuthProvider } from '../../services/mcp/auth.js';
-import type { McpClaudeAIProxyServerConfig, McpHTTPServerConfig, McpSSEServerConfig, McpStdioServerConfig } from '../../services/mcp/types.js';
+import type { McpHTTPServerConfig, McpSSEServerConfig, McpStdioServerConfig } from '../../services/mcp/types.js';
 import { extractAgentMcpServers, filterToolsByServer } from '../../services/mcp/utils.js';
 import { useAppState } from '../../state/AppState.js';
 import { getSessionIngressAuthToken } from '../../utils/sessionIngressAuth.js';
@@ -12,7 +12,7 @@ import { MCPRemoteServerMenu } from './MCPRemoteServerMenu.js';
 import { MCPStdioServerMenu } from './MCPStdioServerMenu.js';
 import { MCPToolDetailView } from './MCPToolDetailView.js';
 import { MCPToolListView } from './MCPToolListView.js';
-import type { AgentMcpServerInfo, MCPViewState, ServerInfo } from './types.js';
+import type { MCPViewState, ServerInfo } from './types.js';
 type Props = {
   onComplete: (result?: string, options?: {
     display?: CommandResultDisplay;
@@ -72,7 +72,6 @@ export function MCPSettings(t0: Props): React.ReactNode {
           const scope = client_0.config.scope;
           const isSSE = client_0.config.type === "sse";
           const isHTTP = client_0.config.type === "http";
-          const isClaudeAIProxy = client_0.config.type === "claudeai-proxy";
           let isAuthenticated: boolean | undefined = undefined;
           if (isSSE || isHTTP) {
             const authProvider = new ClaudeAuthProvider(client_0.name, client_0.config as McpSSEServerConfig | McpHTTPServerConfig);
@@ -86,15 +85,7 @@ export function MCPSettings(t0: Props): React.ReactNode {
             client: client_0,
             scope
           };
-          if (isClaudeAIProxy) {
-            return {
-              ...baseInfo,
-              transport: "claudeai-proxy" as const,
-              isAuthenticated: false,
-              config: client_0.config as McpClaudeAIProxyServerConfig
-            };
-          } else {
-            if (isSSE) {
+          if (isSSE) {
               return {
                 ...baseInfo,
                 transport: "sse" as const,
@@ -117,7 +108,6 @@ export function MCPSettings(t0: Props): React.ReactNode {
                 };
               }
             }
-          }
         }));
         if (cancelled) {
           return;
@@ -147,7 +137,7 @@ export function MCPSettings(t0: Props): React.ReactNode {
         return;
       }
       if (servers.length === 0 && agentMcpServers.length === 0) {
-        onComplete("No MCP servers configured. Please run /doctor if this is unexpected. Otherwise, run `openclaude mcp --help` or visit https://github.com/Gitlawb/openclaude to learn more.");
+        onComplete("No MCP servers configured. Please run /doctor if this is unexpected. Otherwise, run `openclaude mcp --help` or visit https://github.com/Leandrodasilvahuber/huberclaude to learn more.");
       }
     };
     t8 = [servers.length, filteredClients.length, agentMcpServers.length, onComplete];
@@ -207,7 +197,7 @@ export function MCPSettings(t0: Props): React.ReactNode {
           t9 = $[25];
         }
         const serverTools_0 = t9;
-        const defaultTab = viewState.server.transport === "claudeai-proxy" ? "claude.ai" : "Claude Code";
+        const defaultTab = "HuberClaude";
         if (viewState.server.transport === "stdio") {
           let t10;
           if ($[26] !== viewState.server) {

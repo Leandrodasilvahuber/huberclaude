@@ -1,6 +1,5 @@
 import { randomUUID } from 'crypto'
 import type { UUID } from 'crypto'
-import type { Message } from '../../types/message.js'
 import { deriveShortMessageId } from '../../utils/messages.js'
 
 // Module-level registry of message UUIDs queued for removal. We resolve the

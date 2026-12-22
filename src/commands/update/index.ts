@@ -1,10 +1,10 @@
 import type { Command } from '../../types/command.js'
 
 const update = {
-  type: 'local-jsx',
+  type: 'local',
   name: 'update',
-  description: 'Update OpenClaude to the latest version',
-  argumentHint: '[latest|stable|<version>] [--force]',
+  description: 'Check for a newer HuberClaude release',
+  supportsNonInteractive: true,
   load: () => import('./update.js'),
 } satisfies Command
 

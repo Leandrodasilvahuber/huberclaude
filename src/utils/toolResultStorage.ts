@@ -6,7 +6,7 @@ import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources/index.mjs
 import { isUtf8 } from 'node:buffer'
 import { mkdir, open, writeFile, type FileHandle } from 'fs/promises'
 import { join } from 'path'
-import { getOriginalCwd, getSessionId } from '../bootstrap/state.js'
+import { getProjectRoot, getSessionId } from '../bootstrap/state.js'
 import {
   BYTES_PER_TOKEN,
   DEFAULT_MAX_RESULT_SIZE_CHARS,
@@ -102,7 +102,7 @@ export type PersistToolResultError = {
  * Get the session directory (projectDir/sessionId)
  */
 function getSessionDir(): string {
-  return join(getProjectDir(getOriginalCwd()), getSessionId())
+  return join(getProjectDir(getProjectRoot()), getSessionId())
 }
 
 /**
@@ -814,7 +814,7 @@ function contentSize(
 function buildToolNameMap(messages: Message[]): Map<string, string> {
   const map = new Map<string, string>()
   for (const message of messages) {
-    if (message.type !== 'assistant') continue
+    if (message.type !== 'assistant' || message.isVirtual === true) continue
     const content = message.message.content
     if (!Array.isArray(content)) continue
     for (const block of content) {
@@ -833,7 +833,7 @@ function buildToolNameMap(messages: Message[]): Map<string, string> {
  * Returns [] for messages with no eligible blocks.
  */
 function collectCandidatesFromMessage(message: Message): ToolResultCandidate[] {
-  if (message.type !== 'user' || !Array.isArray(message.message.content)) {
+  if (message.type !== 'user' || message.isVirtual === true || !Array.isArray(message.message.content)) {
     return []
   }
   return message.message.content.flatMap(block => {
@@ -903,6 +903,7 @@ function collectCandidatesByMessage(
     if (message.type === 'user') {
       current.push(...collectCandidatesFromMessage(message))
     } else if (message.type === 'assistant') {
+      if (message.isVirtual === true) continue
       if (!seenAsstIds.has(message.message.id)) {
         flush()
         seenAsstIds.add(message.message.id)

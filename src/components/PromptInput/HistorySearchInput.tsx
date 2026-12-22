@@ -3,12 +3,6 @@ import * as React from 'react';
 import { stringWidth } from '../../ink/stringWidth.js';
 import { Box, Text } from '../../ink.js';
 import TextInput from '../TextInput.js';
-type Props = {
-  value: string;
-  onChange: (value: string) => void;
-  historyFailedMatch: boolean;
-  focus: boolean;
-};
 function HistorySearchInput(t0) {
   const $ = _c(10);
   const {

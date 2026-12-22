@@ -90,7 +90,7 @@ function ApiKeyDialog({
 }
 
 /** Picker description for a backend, noting whether its key is set or missing. */
-function backendDescription(option: SearchBackendOption): string {
+export function backendDescription(option: SearchBackendOption): string {
   if (!option.keyEnv) return option.description
   if (hasApiKey(option)) return `${option.description} · key set`
   if (isBackendReady(option)) return option.description
@@ -109,11 +109,9 @@ type Step =
  */
 function SearchSetup({
   onDone,
-  nativeSearchAvailable,
   initialStep,
 }: {
   onDone: LocalJSXCommandOnDone
-  nativeSearchAvailable: boolean
   initialStep: Step
 }): React.ReactNode {
   const [step, setStep] = React.useState<Step>(initialStep)
@@ -130,7 +128,7 @@ function SearchSetup({
       setStep({ kind: 'key-choice', option })
       return
     }
-    finish(applySearchSelection(option, undefined, nativeSearchAvailable, envStore))
+    finish(applySearchSelection(option, undefined, envStore))
   }
 
   if (step.kind === 'key') {
@@ -142,8 +140,8 @@ function SearchSetup({
         onSubmit={key =>
           finish(
             step.setMode
-              ? applySearchSelection(step.option, key, nativeSearchAvailable, envStore)
-              : saveSearchApiKey(step.option, key, nativeSearchAvailable, envStore),
+              ? applySearchSelection(step.option, key, envStore)
+              : saveSearchApiKey(step.option, key, envStore),
           )
         }
       />
@@ -174,7 +172,7 @@ function SearchSetup({
             if (value === 'key') {
               setStep({ kind: 'key', option, setMode: true, warnExposed: false })
             } else {
-              finish(applySearchSelection(option, undefined, nativeSearchAvailable, envStore))
+              finish(applySearchSelection(option, undefined, envStore))
             }
           }}
           onCancel={cancel}
@@ -186,7 +184,7 @@ function SearchSetup({
   return (
     <Dialog
       title="Web search backend"
-      subtitle={describeSearchStatus(nativeSearchAvailable)}
+      subtitle={describeSearchStatus()}
       onCancel={cancel}
     >
       <Select
@@ -216,10 +214,6 @@ function SearchSetup({
  */
 export const call: LocalJSXCommandCall = async (onDone, context, args) => {
   const action = parseSearchArgs(args ?? '')
-  const { hasNativeSearchFallback } = await import(
-    '../../tools/WebSearchTool/WebSearchTool.js'
-  )
-  const nativeSearchAvailable = hasNativeSearchFallback()
   const report = (message: string): null => {
     onDone(message, { display: 'system' })
     return null
@@ -231,14 +225,13 @@ export const call: LocalJSXCommandCall = async (onDone, context, args) => {
     case 'error':
       return report(action.message)
     case 'status':
-      return report(describeSearchStatus(nativeSearchAvailable))
+      return report(describeSearchStatus())
     case 'remove-key':
       return report(removeSearchApiKey(action.option, envStore))
     case 'test':
       return report(
         await runSearchTest(
           action.query,
-          nativeSearchAvailable,
           undefined,
           context?.abortController?.signal,
         ),
@@ -247,7 +240,6 @@ export const call: LocalJSXCommandCall = async (onDone, context, args) => {
       return (
         <SearchSetup
           onDone={onDone}
-          nativeSearchAvailable={nativeSearchAvailable}
           initialStep={{
             kind: 'key',
             option: action.option,
@@ -266,7 +258,6 @@ export const call: LocalJSXCommandCall = async (onDone, context, args) => {
         return (
           <SearchSetup
             onDone={onDone}
-            nativeSearchAvailable={nativeSearchAvailable}
             initialStep={{
               kind: 'key',
               option: action.option,
@@ -276,12 +267,11 @@ export const call: LocalJSXCommandCall = async (onDone, context, args) => {
           />
         )
       }
-      return report(applySearchSelection(action.option, undefined, nativeSearchAvailable, envStore))
+      return report(applySearchSelection(action.option, undefined, envStore))
     case 'picker':
       return (
         <SearchSetup
           onDone={onDone}
-          nativeSearchAvailable={nativeSearchAvailable}
           initialStep={{ kind: 'pick' }}
         />
       )

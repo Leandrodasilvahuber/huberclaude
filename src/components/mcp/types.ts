@@ -1,7 +1,6 @@
 import type {
   ConfigScope,
   MCPServerConnection,
-  McpClaudeAIProxyServerConfig,
   McpHTTPServerConfig,
   McpSSEServerConfig,
   McpStdioServerConfig,
@@ -30,17 +29,10 @@ export type HTTPServerInfo = BaseServerInfo & {
   isAuthenticated?: boolean
 }
 
-export type ClaudeAIServerInfo = BaseServerInfo & {
-  transport: 'claudeai-proxy'
-  config: McpClaudeAIProxyServerConfig
-  isAuthenticated?: boolean
-}
-
 export type ServerInfo =
   | StdioServerInfo
   | SSEServerInfo
   | HTTPServerInfo
-  | ClaudeAIServerInfo
 
 export type AgentMcpServerInfo = {
   name: string

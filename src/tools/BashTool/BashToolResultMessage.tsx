@@ -8,12 +8,6 @@ import { PRODUCT_DISPLAY_NAME } from '../../constants/product.js';
 import { OutputLine } from '../../components/shell/OutputLine.js';
 import { ShellTimeDisplay } from '../../components/shell/ShellTimeDisplay.js';
 import { Box, Text } from '../../ink.js';
-import type { Out as BashOut } from './BashTool.js';
-type Props = {
-  content: Omit<BashOut, 'interrupted'>;
-  verbose: boolean;
-  timeoutMs?: number;
-};
 
 // Pattern to match "Shell cwd was reset to <path>" message
 // Use (?:^|\n) to match either start of string or after a newline

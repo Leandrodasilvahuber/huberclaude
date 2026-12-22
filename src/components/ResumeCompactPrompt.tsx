@@ -5,7 +5,6 @@ import { Dialog } from './design-system/Dialog.js'
 import { ProgressBar } from './design-system/ProgressBar.js'
 import { getContextWindowForModel } from '../utils/context.js'
 import { getEffectiveContextWindowSize } from '../services/compact/autoCompact.js'
-import { getSdkBetas } from '../bootstrap/state.js'
 
 type Props = {
   tokenCount: number
@@ -14,7 +13,7 @@ type Props = {
 }
 
 export function ResumeCompactPrompt({ tokenCount, model, onDone }: Props): React.ReactNode {
-  const contextWindow = getContextWindowForModel(model, getSdkBetas())
+  const contextWindow = getContextWindowForModel(model)
   const effectiveWindow = getEffectiveContextWindowSize(model)
   const percentUsed = Math.round((tokenCount / contextWindow) * 100)
   const effectivePercentUsed = Math.round((tokenCount / effectiveWindow) * 100)

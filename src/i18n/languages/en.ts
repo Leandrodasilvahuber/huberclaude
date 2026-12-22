@@ -25,7 +25,7 @@ export const en = {
     'Show the total cost and duration of the current session',
   'commands.diff.description': 'View uncommitted changes and per-turn diffs',
   'commands.doctor.description':
-    'Diagnose and verify your OpenClaude installation and settings',
+    'Diagnose and verify your HuberClaude installation and settings',
   'commands.dream.description':
     'Run memory consolidation — synthesize recent sessions into durable memories',
   'commands.effort.description': 'Set effort level for model usage',
@@ -39,7 +39,7 @@ export const en = {
   'commands.init.description':
     'Initialize a new project instruction file with codebase documentation',
   'commands.insights.description':
-    'Generate a report analyzing your OpenClaude sessions',
+    'Generate a report analyzing your HuberClaude sessions',
   'commands.install-github-app.description':
     'Set up Claude GitHub Actions for a repository',
   'commands.knowledge.description': 'Manage native Knowledge Graph',
@@ -57,7 +57,7 @@ export const en = {
     'Manage allow & deny tool permission rules',
   'commands.plan.description':
     'Enable plan mode or view the current session plan',
-  'commands.plugin.description': 'Manage OpenClaude plugins',
+  'commands.plugin.description': 'Manage HuberClaude plugins',
   'commands.provider.description': 'Manage API provider profiles',
   'commands.pr-comments.description':
     'Get comments from a GitHub pull request',
@@ -68,6 +68,8 @@ export const en = {
   'commands.request-size.description':
     'Show estimated request context load and top contributors',
   'commands.resume.description': 'Resume a previous conversation',
+  'commands.sessions.description':
+    'List saved conversations to resume or delete them',
   'commands.review.description': 'Review a pull request',
   'commands.rewind.description':
     'Restore the code and/or conversation to a previous point',
@@ -75,11 +77,11 @@ export const en = {
     'Complete a security review of the pending changes on the current branch',
   'commands.skills.description': 'Show skills as a diagram and create, edit or delete them',
   'commands.stats.description':
-    'Show your OpenClaude usage statistics and activity',
+    'Show your HuberClaude usage statistics and activity',
   'commands.status.description':
-    'Show OpenClaude status including version, model, account, API connectivity, and tool statuses',
-  'commands.statusline.description': "Set up OpenClaude's status line UI",
-  'commands.stickers.description': 'Order OpenClaude stickers',
+    'Show HuberClaude status including version, model, account, API connectivity, and tool statuses',
+  'commands.statusline.description': "Set up HuberClaude's status line UI",
+  'commands.stickers.description': 'Order HuberClaude stickers',
   'commands.tasks.description': 'List and manage background tasks',
   'commands.terminal-setup.description':
     'Install Shift+Enter key binding for newlines',
@@ -87,21 +89,29 @@ export const en = {
   'commands.usage.description': 'Show OpenRouter balance and spend',
   'commands.vim.description': 'Toggle between Vim and Normal editing modes',
   'commands.wiki.description':
-    'Initialize and inspect the OpenClaude project wiki',
+    'Initialize and inspect the HuberClaude project wiki',
   'skills.batch.description':
     'Research and plan a large-scale change, then execute it in parallel across 5–30 isolated worktree agents that each open a PR.',
   'skills.batch.whenToUse':
     'Use when the user wants to make a sweeping, mechanical change across many files (migrations, refactors, bulk renames) that can be decomposed into independent parallel units.',
   'skills.debug.ant.description':
-    'Debug your current Claude Code session by reading the session debug log. Includes all event logging',
+    'Debug your current HuberClaude session by reading the session debug log. Includes all event logging',
   'skills.debug.default.description':
     'Enable debug logging for this session and help diagnose issues',
   'skills.loop.description':
     'Run a prompt on a fixed interval or dynamically reschedule it, including bare maintenance-mode loops.',
   'skills.loop.whenToUse':
     'When the user wants to poll for status, babysit a workflow, run recurring maintenance, or keep re-running a prompt within the current session.',
+  'skills.skillDoctor.description':
+    'Audit loaded skills: which went unused this session and what they cost in context.',
+  'skills.lessPermissionPrompts.description':
+    'Scan recent sessions for frequently prompted read-only commands and propose a project allowlist.',
+  'skills.dataviz.description':
+    'Chart and dashboard design guidance, with a palette contrast validator.',
+  'skills.autoModeSetup.description':
+    'Inspect this project and recent sessions, then write autoMode classifier configuration.',
   'skills.simplify.description':
     'Review changed code for reuse, quality, and efficiency, then fix any issues found.',
   'skills.update-config.description':
-    'Use this skill to configure the Claude Code harness via settings.json. Automated behaviors ("from now on when X", "each time X", "whenever X", "before/after X") require hooks configured in settings.json - the harness executes these, not Claude, so memory/preferences cannot fulfill them. Also use for: permissions ("allow X", "add permission", "move permission to"), env vars ("set X=Y"), hook troubleshooting, or any changes to settings.json/settings.local.json files. Examples: "allow npm commands", "add bq permission to global settings", "move permission to user settings", "set DEBUG=true", "when claude stops show X". For simple settings like theme/model, use Config tool.',
+    'Use this skill to configure the HuberClaude harness via settings.json. Automated behaviors ("from now on when X", "each time X", "whenever X", "before/after X") require hooks configured in settings.json - the harness executes these, not Claude, so memory/preferences cannot fulfill them. Also use for: permissions ("allow X", "add permission", "move permission to"), env vars ("set X=Y"), hook troubleshooting, or any changes to settings.json/settings.local.json files. Examples: "allow npm commands", "add bq permission to global settings", "move permission to user settings", "set DEBUG=true", "when claude stops show X". For simple settings like theme/model, use Config tool.',
 } as const

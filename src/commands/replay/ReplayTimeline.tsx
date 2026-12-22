@@ -1,4 +1,3 @@
-import { c as _c } from "react-compiler-runtime";
 import * as React from 'react';
 import { Box, Text, useInput } from '../../ink.js';
 import { SessionSummary } from '../../components/SessionSummary.js';

@@ -8,7 +8,7 @@
  */
 
 import { readFileSync, existsSync, readdirSync, rmSync, mkdirSync, writeFileSync, statSync } from 'fs'
-import { join, basename } from 'path'
+import { join } from 'path'
 import { getAutoMemPath } from '../memdir/paths.js'
 import { searchMemdirIndex, clearIndex, getIndexPath, getIndexMetaPath } from '../memdir/vectorIndex.js'
 import { parseFrontmatter } from './frontmatterParser.js'
@@ -101,7 +101,7 @@ function currentProjectKey(): string {
  * Returns the deduplicated candidate project keys for legacy-store lookup.
  * The memdir resolves facts under the canonical git root, but legacy JSON/SQLite
  * stores were written under the raw cwd key. Probe the git-root key first so a
- * store created from the repo root is still found when OpenClaude runs from a
+ * store created from the repo root is still found when HuberClaude runs from a
  * subdirectory; the cwd key remains as a fallback (P1).
  */
 function getLegacyProjectKeys(): string[] {
@@ -145,7 +145,7 @@ interface LegacySource {
   artifactBytes: Map<string, Buffer>
 }
 
-// Legacy knowledge-graph shapes (JSON stores written by older OpenClaude
+// Legacy knowledge-graph shapes (JSON stores written by older HuberClaude
 // versions and the SQLite store read at line ~400). All field types are
 // `unknown` because the on-disk format predates our schema; helpers in this
 // file sanitize as they read.
@@ -469,9 +469,9 @@ function readLegacySqliteStore(dbPath: string): SqliteReadResult {
     }
   } catch {
     try {
-      // The distributed CLI runs on Node. Node 22.5+ exposes a compatible
-      // synchronous reader, so a store originally created by a Bun-based
-      // OpenClaude install can still migrate after the user changes runtimes.
+      // The distributed CLI runs on Node, whose supported versions expose a
+      // compatible synchronous reader, so a store originally created by a Bun-based
+      // HuberClaude install can still migrate after the user changes runtimes.
       const DatabaseSync = _require('node:sqlite').DatabaseSync
       openDatabase = () => {
         const db: { prepare: (sql: string) => { all: () => SqliteRow[] }; close?: () => void } = new DatabaseSync(dbPath, { readOnly: true })

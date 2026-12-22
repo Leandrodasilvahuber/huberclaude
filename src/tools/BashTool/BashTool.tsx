@@ -7,7 +7,6 @@ import * as React from 'react';
 import type { CanUseToolFn } from 'src/hooks/useCanUseTool.js';
 import type { AppState } from 'src/state/AppState.js';
 import { z } from 'zod/v4';
-import { getKairosActive } from '../../bootstrap/state.js';
 import { TOOL_SUMMARY_MAX_LENGTH } from '../../constants/toolLimits.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from '../../services/analytics/index.js';
 import { notifyVscodeFileUpdated } from '../../services/mcp/vscodeSdkMcp.js';
@@ -227,7 +226,7 @@ const DISALLOWED_AUTO_BACKGROUND_COMMANDS = ['sleep' // Sleep should run in fore
 // Check if background tasks are disabled at module load time
 const isBackgroundTasksDisabled =
 // eslint-disable-next-line custom-rules/no-process-env-top-level -- Intentional: schema must be defined at module load
-isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS);
+isEnvTruthy(process.env.OPENCLAUDE_DISABLE_BACKGROUND_TASKS);
 const fullInputSchema = lazySchema(() => z.strictObject({
   command: z.string().describe('The command to execute'),
   timeout: semanticNumber(z.number().optional()).describe(`Optional timeout in milliseconds (max ${getMaxTimeoutMs()})`),
@@ -652,7 +651,7 @@ export const BashTool = buildTool({
     // `new RegExp` per call. userFacingName runs per-render for every bash
     // message in history; with ~50 msgs + one slow-to-tokenize command, this
     // exceeds the shimmer tick → transition abort → infinite retry (#21605).
-    return isEnvTruthy(process.env.CLAUDE_CODE_BASH_SANDBOX_SHOW_INDICATOR) && shouldUseSandboxForPresentation(input) ? 'SandboxedBash' : 'Bash';
+    return isEnvTruthy(process.env.OPENCLAUDE_BASH_SANDBOX_SHOW_INDICATOR) && shouldUseSandboxForPresentation(input) ? 'SandboxedBash' : 'Bash';
   },
   getToolUseSummary(input) {
     if (!input?.command) {
@@ -823,7 +822,8 @@ export const BashTool = buildTool({
         preventCwdChanges,
         isMainThread,
         toolUseId: toolUseContext.toolUseId,
-        agentId: toolUseContext.agentId
+        agentId: toolUseContext.agentId,
+        foregroundOnly: toolUseContext.replInnerExecution === true
       });
 
       // Consume the generator and capture the return value
@@ -927,11 +927,11 @@ export const BashTool = buildTool({
         const errorExtraction = extractClaudeCodeHints(
           outputWithSbFailures,
           input.command,
-        )
-        let errorStdout = errorExtraction.stripped
+        );
+        let errorStdout = errorExtraction.stripped;
         if (isMainThread) {
           for (const hint of errorExtraction.hints) {
-            maybeRecordPluginHint(hint)
+            maybeRecordPluginHint(hint);
           }
         }
         if (result.outputFilePath && result.outputTaskId) {
@@ -940,7 +940,7 @@ export const BashTool = buildTool({
             result.outputTaskId,
             MAX_PERSISTED_SHELL_OUTPUT_SIZE,
             input.command,
-          )
+          );
           if (persistedForError) {
             if (isMainThread) {
               for (const hint of persistedForError.previewHints ?? []) {
@@ -949,8 +949,8 @@ export const BashTool = buildTool({
                     captured.v === hint.v &&
                     captured.type === hint.type &&
                     captured.value === hint.value,
-                )
-                if (!alreadyCaptured) maybeRecordPluginHint(hint)
+                );
+                if (!alreadyCaptured) maybeRecordPluginHint(hint);
               }
             }
             errorStdout = appendPersistedOutputHint(
@@ -961,7 +961,7 @@ export const BashTool = buildTool({
               persistedForError.preview,
               persistedForError.previewStrategy,
               sandboxDiagnostics,
-            )
+            );
           }
         }
         throw new ShellError(errorStdout, result.stderr || '', result.code, result.interrupted, {
@@ -1031,7 +1031,7 @@ export const BashTool = buildTool({
     }
     let strippedStdout = stripEmptyLines(stdout);
 
-    // Claude Code hints protocol: CLIs/SDKs gated on CLAUDECODE=1 emit a
+    // HuberClaude hints protocol: CLIs/SDKs gated on CLAUDECODE=1 emit a
     // `<claude-code-hint />` tag to stderr (merged into stdout here). Scan,
     // record for useClaudeCodeHintRecommendation to surface, then strip
     // so the model never sees the tag — a zero-token side channel.
@@ -1109,7 +1109,8 @@ async function* runShellCommand({
   preventCwdChanges,
   isMainThread,
   toolUseId,
-  agentId
+  agentId,
+  foregroundOnly
 }: {
   input: BashToolInput;
   commandAnalysis: BashCommandAnalysis;
@@ -1120,6 +1121,7 @@ async function* runShellCommand({
   isMainThread?: boolean;
   toolUseId?: string;
   agentId?: AgentId;
+  foregroundOnly?: boolean;
 }): AsyncGenerator<{
   type: 'progress';
   output: string;
@@ -1156,7 +1158,11 @@ async function* runShellCommand({
   // Determine if auto-backgrounding should be enabled
   // Only enable for commands that are allowed to be auto-backgrounded
   // and when background tasks are not disabled
-  const shouldAutoBackground = !isBackgroundTasksDisabled && isAutobackgroundingAllowed(command);
+  const shouldAutoBackground = foregroundOnly !== true && !isBackgroundTasksDisabled && isAutobackgroundingAllowed(command);
+  if (run_in_background === true && foregroundOnly === true) {
+    throw new Error('run_in_background is unavailable inside REPL foreground scripts');
+  }
+
   const shellCommand = await exec(command, abortController.signal, 'bash', {
     timeout: timeoutMs,
     onProgress(lastLines, allLines, totalLines, totalBytes, isIncomplete) {
@@ -1247,18 +1253,6 @@ async function* runShellCommand({
     shellCommand.onTimeout(backgroundFn => {
       startBackgrounding('tengu_bash_command_timeout_backgrounded', backgroundFn);
     });
-  }
-
-  // In assistant mode, the main agent should stay responsive. Auto-background
-  // blocking commands after ASSISTANT_BLOCKING_BUDGET_MS so the agent can keep
-  // coordinating instead of waiting. The command keeps running — no state loss.
-  if (feature('KAIROS') && getKairosActive() && isMainThread && !isBackgroundTasksDisabled && run_in_background !== true) {
-    setTimeout(() => {
-      if (shellCommand.status === 'running' && backgroundShellId === undefined) {
-        assistantAutoBackgrounded = true;
-        startBackgrounding('tengu_bash_command_assistant_auto_backgrounded');
-      }
-    }, ASSISTANT_BLOCKING_BUDGET_MS).unref();
   }
 
   // Handle Claude asking to run it in the background explicitly
@@ -1386,7 +1380,7 @@ async function* runShellCommand({
 
       // Show minimal backgrounding UI if available
       // Skip if background tasks are disabled
-      if (!isBackgroundTasksDisabled && backgroundShellId === undefined && elapsedSeconds >= PROGRESS_THRESHOLD_MS / 1000 && setToolJSX) {
+      if (foregroundOnly !== true && !isBackgroundTasksDisabled && backgroundShellId === undefined && elapsedSeconds >= PROGRESS_THRESHOLD_MS / 1000 && setToolJSX) {
         // Register this command as a foreground task so it can be backgrounded via Ctrl+B
         if (!foregroundTaskId) {
           foregroundTaskId = registerForeground({

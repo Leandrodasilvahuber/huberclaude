@@ -81,7 +81,7 @@ export function CoordinatorTaskPanel(): React.ReactNode {
  * stays accurate without needing its own tick.
  */
 export function useCoordinatorTaskCount() {
-  const tasks = useAppState(_temp);
+  useAppState(_temp);
   let t0;
   t0 = 0;
   return t0;
@@ -133,13 +133,6 @@ function MainLine(t0) {
   }
   return t5;
 }
-type AgentLineProps = {
-  task: LocalAgentTaskState;
-  name?: string;
-  isSelected?: boolean;
-  isViewed?: boolean;
-  onClick?: () => void;
-};
 function AgentLine(t0) {
   const $ = _c(32);
   const {

@@ -38,6 +38,54 @@ type Dependencies = {
   shouldPreserveGeminiThoughtSignature(model: string | undefined): boolean
 }
 
+function isOpenAIStrictJsonSchema(schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return false
+  }
+  const node = schema as Record<string, unknown>
+  if (node.type === 'object' || node.properties !== undefined) {
+    if (node.additionalProperties !== false) {
+      return false
+    }
+    const properties = node.properties
+    if (
+      properties &&
+      typeof properties === 'object' &&
+      !Array.isArray(properties)
+    ) {
+      const keys = Object.keys(properties as Record<string, unknown>)
+      const required = Array.isArray(node.required)
+        ? new Set(
+            node.required.filter((k): k is string => typeof k === 'string'),
+          )
+        : new Set<string>()
+      if (keys.some((key) => !required.has(key))) {
+        return false
+      }
+      for (const child of Object.values(
+        properties as Record<string, unknown>,
+      )) {
+        if (!isOpenAIStrictJsonSchema(child)) {
+          return false
+        }
+      }
+    }
+  }
+  if (node.items !== undefined && !isOpenAIStrictJsonSchema(node.items)) {
+    return false
+  }
+  for (const branchKey of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const branches = node[branchKey]
+    if (
+      Array.isArray(branches) &&
+      !branches.every((branch) => isOpenAIStrictJsonSchema(branch))
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 export function prepareOpenAIRequest({
   request,
   params,
@@ -144,6 +192,21 @@ export function prepareOpenAIRequest({
   ) {
     body.max_tokens = body.max_completion_tokens
     delete body.max_completion_tokens
+  }
+  const outputFormat = (
+    params.output_config as
+      | { format?: { type?: string; schema?: Record<string, unknown> } }
+      | undefined
+  )?.format
+  if (outputFormat?.type === 'json_schema' && outputFormat.schema) {
+    body.response_format = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'structured_output',
+        strict: isOpenAIStrictJsonSchema(outputFormat.schema),
+        schema: outputFormat.schema,
+      },
+    }
   }
   for (const field of shimConfig.removeBodyFields ?? []) delete body[field]
   if (params.temperature !== undefined) body.temperature = params.temperature

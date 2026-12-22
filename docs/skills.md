@@ -1,6 +1,6 @@
 # Skills
 
-A skill is a folder with a `SKILL.md` file. OpenClaude loads every skill it finds in the project's `.openclaude/skills` directory and in your user skills directory at start, and the model can invoke them by name. This guide covers the `openclaude skills` commands, what each install path checks, and how to keep checking installed skills after that.
+A skill is a folder with a `SKILL.md` file. HuberClaude loads every skill it finds in the project's `.openclaude/skills` directory and in your user skills directory at start, and the model can invoke them by name. It also reads skills that other coding agents keep in `~/.agents/skills`, and in `~/.claude/skills` if you turn that on; see [Skills from other agents](#skills-from-other-agents). This guide covers the `openclaude skills` commands, what each install path checks, and how to keep checking installed skills after that.
 
 ## Commands
 
@@ -15,7 +15,7 @@ openclaude skills verify [options]                 Check installed skills for re
 
 ## Install from the registry
 
-The default registry is the Gitlawb Skill Hub, published as `registry.json` in [Gitlawb/openclaude-skills](https://github.com/Gitlawb/openclaude-skills).
+The default registry is the Twigpine Skill Hub, published as `registry.json` in [Twigpine/openclaude-skills](https://github.com/Twigpine/openclaude-skills).
 Install a skill by its registry id:
 
 ```bash
@@ -54,11 +54,36 @@ openclaude skills install ./my-skills/deploy
 
 ## List, show, validate, remove
 
-`list` prints every installed skill with its status and description; add `--json` for machine output. `show <name>` prints the source, trust tier, and the full skill text. `validate <path>` checks a skill directory before you publish it: the frontmatter fields, the skill name, the file size limits, and a few content patterns such as a `curl` piped to a shell. It does not compare the files with a registry digest. `remove <name>` deletes a project skill; add `--global` for a user skill.
+`list` prints every installed skill with its status and description; add `--json` for machine output. `show <name>` prints the source, trust tier, and the full skill text. `validate <path>` checks a skill directory before you publish it: the frontmatter fields, the skill name, the file size limits, and a few content patterns such as a `curl` piped to a shell. It does not compare the files with a registry digest. `remove <name>` deletes a project skill; add `--global` for a user skill. It never deletes a skill read from another agent's directory.
+
+## Plugin options
+
+In a plugin skill or agent, `${user_config.ttl}` uses the saved value of `ttl` or, if none is saved, its `default` in the plugin manifest’s `userConfig`. Hooks and plugin MCP and LSP servers use the same fallback. Opening the options dialog in `/plugin` shows the default for an unsaved field. Press Enter to save it. Sensitive fields stay blank in the dialog and appear as placeholders in skill and agent text.
+
+## Skills from other agents
+
+Other coding agents keep user skills in their own directories. HuberClaude also reads two of them, read-only, after all of its own skills:
+
+| Directory | Written by | Default | Setting |
+|---|---|---|---|
+| `~/.agents/skills` | Codex and other agents that share this directory, and `npx skills` global installs | on | `agentsSkillsEnabled` |
+| `~/.claude/skills` | Claude Code | off | `claudeCodeSkillsEnabled` |
+
+Turn either directory on or off in `/config`, or set the key in your user settings file, `~/.openclaude/settings.json`:
+
+```json
+{ "claudeCodeSkillsEnabled": true }
+```
+
+- A skill from these directories never replaces anything of HuberClaude's. When a project, user, plugin, or bundled skill, or a built-in command, has the same name, the other agent's skill is skipped. When both directories hold a skill with the same name, the one in `~/.agents/skills` loads. A skill folder linked into more than one of these directories loads once, and from `~/.openclaude/skills` when it is linked there.
+- HuberClaude does not write to these directories. `openclaude skills remove` refuses skills that come from them and names the directory to remove them from.
+- The two settings are read from user, local, `--settings`, and managed settings only. A project's `.openclaude/settings.json` cannot change them, so a cloned repository cannot make HuberClaude read another tool's directory. `/config` writes your user settings. Managed, `--settings`, and local settings outrank user settings, so when one of them sets a directory's value, `/config` hides that directory's toggle and `/skills` shows no hint for it. Both directories are skipped with `--bare`, when `--setting-sources` leaves out `user`, and when managed settings restrict skills to plugins.
+- The model sees skills through a listing with a size budget. When the listing runs over budget, skills from these directories are listed by name only before any HuberClaude skill description is shortened.
+- When a directory that is off holds skills, `/skills` and `openclaude skills list` show how many and how to turn it on. `openclaude skills list --json` and `openclaude skills show <name>` identify their source as `agents` or `claude-code`; JSON output includes a `siblingHome` field.
 
 ## What the install checks cover
 
-The digest check runs once, at install time, on the `SKILL.md` text, and only on the registry and URL paths. After that, OpenClaude reads `skill.json` for metadata only and loads whatever is in the skill folder. `validate` checks structure and rejects a few content patterns, such as a `curl` piped to a shell or a credential collection instruction, but it does not compare the installed files with the registry digest. So a skill edited on disk after install, by hand, by a script, or by another tool, loads on the next run with no warning:
+The digest check runs once, at install time, on the `SKILL.md` text, and only on the registry and URL paths. After that, HuberClaude reads `skill.json` for metadata only and loads whatever is in the skill folder. `validate` checks structure and rejects a few content patterns, such as a `curl` piped to a shell or a credential collection instruction, but it does not compare the installed files with the registry digest. So a skill edited on disk after install, by hand, by a script, or by another tool, loads on the next run with no warning:
 
 ```text
 $ openclaude skills install gitlawb/ci-fix
@@ -76,19 +101,19 @@ ci-fix  enabled   Diagnoses and fixes CI pipeline failures.
 
 ```text
 $ openclaude skills verify
-Found 2 installed skills. Revocation list: https://raw.githubusercontent.com/Gitlawb/openclaude-skills/main/revocations.json
+Found 2 installed skills. Revocation list: https://raw.githubusercontent.com/Twigpine/openclaude-skills/main/revocations.json
   ci-fix     ok
   hand-made  skipped (no registry metadata)
 eyebrow not found; install it to check skill contents against a lockfile (see docs/skills.md).
 ```
 
-When an executable named `eyebrow` is on `PATH`, or `OPENCLAUDE_EYEBROW_BIN` names one, and the project has a lockfile, `verify` runs `eyebrow verify --path . --lockfile eyebrowlock.json` in the project directory, shows its output, and prints the path of the binary it ran. `--lockfile` names another lockfile and `--policy` adds `--ci` and the policy file to the eyebrow run. `verify` does not check the eyebrow version. An eyebrow older than 0.4.4 finds no OpenClaude skills and reports every locked skill as removed, so use 0.4.6 or newer, as the next section explains. That section also shows how to create the lockfile and how to read the verdict.
+When an executable named `eyebrow` is on `PATH`, or `OPENCLAUDE_EYEBROW_BIN` names one, and the project has a lockfile, `verify` runs `eyebrow verify --path . --lockfile eyebrowlock.json` in the project directory, shows its output, and prints the path of the binary it ran. `--lockfile` names another lockfile and `--policy` adds `--ci` and the policy file to the eyebrow run. `verify` does not check the eyebrow version. An eyebrow older than 0.4.4 finds no HuberClaude skills and reports every locked skill as removed, so use 0.4.6 or newer, as the next section explains. That section also shows how to create the lockfile and how to read the verdict.
 
 Exit codes: `1` when a skill is revoked, when the revocation list cannot be read, or when eyebrow cannot be started; otherwise the eyebrow exit code; `0` when both checks pass, and also when eyebrow is absent or the lockfile is missing, in which case `verify` prints what to install or run.
 
 ## Check installed skills after install
 
-[eyebrow](https://github.com/alexverify/eyebrow) is a separate, MIT-licensed single binary that records a hash of every skill, MCP server, hook, and rule it finds across coding tools in a lockfile you commit, and reports what changed since. Discovery of OpenClaude skills in the project's `.openclaude/skills` and in `~/.openclaude/skills` shipped in eyebrow 0.4.4, and 0.4.5 added the egress fingerprint used below; see the [changelog](https://github.com/alexverify/eyebrow/blob/main/CHANGELOG.md). Use 0.4.6 or newer: in 0.4.5 a skill folder that is a symlink appeared in the inventory with no hashed files, so a clean `verify` said nothing about the contents behind the link. 0.4.6 hashes the linked contents.
+[eyebrow](https://github.com/alexverify/eyebrow) is a separate, MIT-licensed single binary that records a hash of every skill, MCP server, hook, and rule it finds across coding tools in a lockfile you commit, and reports what changed since. Discovery of HuberClaude skills in the project's `.openclaude/skills` and in `~/.openclaude/skills` shipped in eyebrow 0.4.4, and 0.4.5 added the egress fingerprint used below; see the [changelog](https://github.com/alexverify/eyebrow/blob/main/CHANGELOG.md). Use 0.4.6 or newer: in 0.4.5 a skill folder that is a symlink appeared in the inventory with no hashed files, so a clean `verify` said nothing about the contents behind the link. 0.4.6 hashes the linked contents.
 
 Record the skills you reviewed:
 

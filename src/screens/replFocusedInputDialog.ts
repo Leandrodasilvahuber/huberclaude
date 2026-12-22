@@ -4,7 +4,7 @@ export type CriticalInputDialog =
   | 'prompt'
   | 'worker-sandbox-permission'
   | 'elicitation'
-  | 'cost';
+;
 
 /**
  * Permission and hook prompts must take focus immediately. Suppressing them
@@ -17,7 +17,6 @@ export function resolveCriticalInputDialog(options: {
   promptPending: boolean;
   workerSandboxPermissionPending: boolean;
   elicitationPending: boolean;
-  showingCostDialog: boolean;
   allowDialogsWithAnimation: boolean;
 }): CriticalInputDialog | undefined {
   if (options.sandboxPermissionPending) return 'sandbox-permission';
@@ -30,9 +29,6 @@ export function resolveCriticalInputDialog(options: {
   }
   if (options.allowDialogsWithAnimation && options.elicitationPending) {
     return 'elicitation';
-  }
-  if (options.allowDialogsWithAnimation && options.showingCostDialog) {
-    return 'cost';
   }
   return undefined;
 }

@@ -13,7 +13,6 @@ import {
   modelUsesOpenAIEffort,
   openAIEffortToStandard,
 } from '../utils/effort.js'
-import { getAPIProvider } from '../utils/model/providers.js'
 import { Select } from './CustomSelect/select.js'
 import { effortLevelToSymbol } from './EffortIndicator.js'
 import { KeyboardShortcutHint } from './design-system/KeyboardShortcutHint.js'
@@ -35,13 +34,10 @@ export function EffortPicker({ onSelect, onCancel }: Props) {
   const model = useMainLoopModel()
   const appStateEffort = useAppState((s) => s.effortValue)
   const setAppState = useSetAppState()
-  const provider = getAPIProvider()
   const usesOpenAIEffort = modelUsesOpenAIEffort(model)
   const availableLevels = getAvailableEffortLevels(model)
   const currentDisplayedLevel = getDisplayedEffortLevel(model, appStateEffort)
 
-  // For OpenAI/Codex, get the model's default reasoning effort
-  const modelReasoningEffort = undefined
   const options: EffortOption[] = [
     {
       label: <EffortOptionLabel level="auto" text="Auto" isCurrent={false} />,
@@ -104,7 +100,7 @@ export function EffortPicker({ onSelect, onCancel }: Props) {
         ? 'xhigh'
         : appStateEffort
           ? String(appStateEffort)
-          : (modelReasoningEffort || 'auto'))
+          : ('auto'))
     : (appStateEffort ? String(appStateEffort) : 'auto')
 
   return (
@@ -112,12 +108,7 @@ export function EffortPicker({ onSelect, onCancel }: Props) {
       <Box marginBottom={1} flexDirection="column">
         <Text color="remember" bold={true}>Set effort level</Text>
         <Text dimColor={true}>
-            {supportsEffort && usesOpenAIEffort
-              ? `OpenAI/Codex provider (${provider})`
-              : supportsEffort
-              ? `Claude model · ${provider} provider`
-              : `Effort not supported for this model`
-          }
+            {supportsEffort ? model : 'Effort not supported for this model'}
         </Text>
       </Box>
 

@@ -11,6 +11,8 @@ import {
 } from '../../bootstrap/state.js'
 import { quote } from '../bash/shellQuote.js'
 import { isInBundledMode } from '../bundledMode.js'
+import { getOriginalProcessEnvBeforeSettings } from '../managedEnvConstants.js'
+import { PROVIDER_SELECTION_FLAGS } from '../providerSelectionFlags.js'
 import type { PermissionMode } from '../permissions/PermissionMode.js'
 import { getTeammateModeFromSnapshot } from './backends/teammateModeSnapshot.js'
 import { TEAMMATE_COMMAND_ENV_VAR } from './constants.js'
@@ -96,46 +98,26 @@ export function buildInheritedCliFlags(options?: {
  * parent's env, so we forward any that are set in the current process.
  */
 const TEAMMATE_ENV_VARS = [
-  // API provider selection — without these, teammates default to firstParty
-  // and send requests to the wrong endpoint (GitHub issue #23561)
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_FOUNDRY',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_USE_OPENAI',
+  ...PROVIDER_SELECTION_FLAGS,
   'GITHUB_TOKEN',
   'GH_TOKEN',
+  'HUBERCLAUDE_OPENROUTER_API_KEY',
   'OPENAI_API_KEYS',
   'OPENAI_API_KEY',
-  'LLMTR_API_KEY',
-  'CMD_API_KEY',
-  'COMMANDCODE_API_KEY',
-  'COMMAND_CODE_API_KEY',
   'OPENAI_BASE_URL',
   'OPENAI_API_BASE',
   'OPENAI_MODEL',
-  'GEMINI_API_KEY',
-  'GEMINI_BASE_URL',
-  'GEMINI_MODEL',
-  'GOOGLE_API_KEY',
-  'MISTRAL_API_KEY',
-  'MISTRAL_MODEL',
-  'MISTRAL_BASE_URL',
-  // Custom API endpoint
-  'ANTHROPIC_BASE_URL',
   // Config directory override (preferred name + legacy alias)
   'OPENCLAUDE_CONFIG_DIR',
   'CLAUDE_CONFIG_DIR',
   // CCR marker — teammates need this for CCR-aware code paths. Auth finds
   // its own way via /home/claude/.claude/remote/.oauth_token regardless;
   // the FD env var wouldn't help (pipe FDs don't cross tmux).
-  'CLAUDE_CODE_REMOTE',
+  'OPENCLAUDE_REMOTE',
   // Auto-memory gate (memdir/paths.ts) checks REMOTE && !MEMORY_DIR to
   // disable memory on ephemeral CCR filesystems. Forwarding REMOTE alone
   // would flip teammates to memory-off when the parent has it on.
-  'CLAUDE_CODE_REMOTE_MEMORY_DIR',
+  'OPENCLAUDE_REMOTE_MEMORY_DIR',
   // Upstream proxy — the parent's MITM relay is reachable from teammates
   // (same container network). Forward the proxy vars so teammates route
   // customer-configured upstream traffic through the relay for credential
@@ -157,16 +139,20 @@ const TEAMMATE_ENV_VARS = [
 
 /**
  * Builds the `env KEY=VALUE ...` string for teammate spawn commands.
- * Always includes CLAUDECODE=1 and CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1,
+ * Always includes CLAUDECODE=1 and OPENCLAUDE_EXPERIMENTAL_AGENT_TEAMS=1,
  * plus any provider/config env vars that are set in the current process.
  */
 export function buildInheritedEnvVars(): string {
+  const autoModePin =
+    getOriginalProcessEnvBeforeSettings().OPENCLAUDE_AUTO_MODE_BASE_URL
   const envVars = [
     'CLAUDECODE=1',
-    'CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1',
+    'OPENCLAUDE_EXPERIMENTAL_AGENT_TEAMS=1',
     // Teammates should inherit the leader-selected provider route instead of
     // replaying persisted ~/.claude or settings.env provider defaults.
-    'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1',
+    'OPENCLAUDE_PROVIDER_MANAGED_BY_HOST=1',
+    // Only the launch shell can grant trust. Clear any stale tmux pin too.
+    `OPENCLAUDE_AUTO_MODE_BASE_URL=${quote([autoModePin ?? ''])}`,
   ]
 
   for (const key of TEAMMATE_ENV_VARS) {

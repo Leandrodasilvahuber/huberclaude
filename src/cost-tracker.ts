@@ -2,20 +2,17 @@ import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messag
 import chalk from 'chalk'
 import {
   extractCacheMetrics,
-  resolveCacheProvider,
 } from './services/api/cacheMetrics.js'
 import {
   recordRequest as recordCacheRequest,
   resetSessionCacheStats,
 } from './services/api/cacheStatsTracker.js'
-import { getAPIProvider, isGithubNativeAnthropicMode } from './utils/model/providers.js'
 import { getRoutingSummaryForDisplay, resetRoutingTally } from './services/api/smartRouting/index.js'
 import { getSettings_DEPRECATED } from './utils/settings/settings.js'
 import {
   addToTotalCostState,
   addToTotalLinesChanged,
   getModelUsage,
-  getSdkBetas,
   getSessionId,
   getTotalAPIDuration,
   getTotalAPIDurationWithoutRetries,
@@ -50,7 +47,6 @@ import {
   getContextWindowForModel,
   getModelMaxOutputTokens,
 } from './utils/context.js'
-import { isFastModeEnabled } from './utils/fastMode.js'
 import { formatDuration, formatNumber } from './utils/format.js'
 import type { FpsMetrics } from './utils/fpsTracker.js'
 import { getCanonicalName } from './utils/model/model.js'
@@ -124,7 +120,7 @@ export function getStoredSessionCosts(
         model,
         {
           ...usage,
-          contextWindow: getContextWindowForModel(model, getSdkBetas()),
+          contextWindow: getContextWindowForModel(model),
           maxOutputTokens: getModelMaxOutputTokens(model).default,
         },
       ]),
@@ -197,7 +193,7 @@ export function saveCurrentSessionCosts(fpsMetrics?: FpsMetrics): void {
 }
 
 function formatCost(cost: number, maxDecimalPlaces: number = 4): string {
-  return `$${cost > 0.5 ? round(cost, 100).toFixed(2) : cost.toFixed(maxDecimalPlaces)}`
+  return `$${cost > 0.5 ? (Math.round(cost * 100) / 100).toFixed(2) : cost.toFixed(maxDecimalPlaces)}`
 }
 
 function formatModelUsage(): string {
@@ -306,9 +302,6 @@ Total code changes:    ${getTotalLinesAdded()} ${getTotalLinesAdded() === 1 ? 'l
 ${modelUsageDisplay}${routingSection}`
 }
 
-function round(number: number, precision: number): number {
-  return Math.round(number * precision) / precision
-}
 
 // Env-gated verbose token usage log. Treated as a boolean regardless of
 // value specifics — any truthy-ish string switches it on. `verbose` is the
@@ -343,7 +336,7 @@ function addToTotalModelUsage(
   modelUsage.webSearchRequests +=
     usage.server_tool_use?.web_search_requests ?? 0
   modelUsage.costUSD += cost
-  modelUsage.contextWindow = getContextWindowForModel(model, getSdkBetas())
+  modelUsage.contextWindow = getContextWindowForModel(model)
   modelUsage.maxOutputTokens = getModelMaxOutputTokens(model).default
   return modelUsage
 }
@@ -357,31 +350,20 @@ export function addToTotalSessionCost(
   addToTotalCostState(cost, modelUsage, model)
 
   // Record normalized cache metrics for REPL display + /cache-stats.
-  // Resolved from the current process provider — at this point `usage` has
-  // already been Anthropic-shaped by the shim layer, so we feed the
-  // corresponding bucket (anthropic / copilot-claude / openai-like) to the
-  // extractor. For providers that genuinely don't report cache data
-  // (vanilla Copilot, Ollama), resolveCacheProvider steers us to
-  // supported:false so the UI shows "N/A" instead of lying with "0%".
-  const cacheProvider = resolveCacheProvider(getAPIProvider(), {
-    githubNativeAnthropic: isGithubNativeAnthropicMode(model),
-    openAiBaseUrl: process.env.OPENAI_BASE_URL ?? process.env.OPENAI_API_BASE,
-  })
   const cacheMetrics = extractCacheMetrics(
     usage as unknown as Record<string, unknown>,
-    cacheProvider,
   )
   recordCacheRequest(cacheMetrics, model)
 
   // Opt-in structured per-request debug log on stderr. Power-user knob, not
-  // shown in the REPL — complements CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT
+  // shown in the REPL — complements OPENCLAUDE_ENABLE_TOKEN_USAGE_ATTACHMENT
   // (which is model-facing). Any truthy value except "0"/"false" enables it.
   if (shouldLogTokenUsageVerbose()) {
     process.stderr.write(
       JSON.stringify({
         tag: 'openclaude.tokenUsage',
         model,
-        provider: cacheProvider,
+        provider: 'openrouter',
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
         cache_read_input_tokens: usage.cache_read_input_tokens ?? 0,
@@ -392,11 +374,6 @@ export function addToTotalSessionCost(
       }) + '\n',
     )
   }
-
-  const attrs =
-    isFastModeEnabled() && usage.speed === 'fast'
-      ? { model, speed: 'fast' }
-      : { model }
 
   let totalCost = cost
   for (const advisorUsage of getAdvisorUsage(usage)) {

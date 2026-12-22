@@ -1,4 +1,3 @@
-import { feature } from 'bun:bundle'
 import { chmod, open, rename, stat, unlink } from 'fs/promises'
 import mapValues from 'lodash-es/mapValues.js'
 import memoize from 'lodash-es/memoize.js'
@@ -6,10 +5,10 @@ import { dirname, join, parse } from 'path'
 import { getPlatform } from 'src/utils/platform.js'
 import type { PluginError } from '../../types/plugin.js'
 import { getPluginErrorMessage } from '../../types/plugin.js'
-import { isClaudeInChromeMCPServer } from '../../utils/claudeInChrome/common.js'
 import {
   getCurrentProjectConfig,
   getGlobalConfig,
+  isWorkspaceTrusted,
   saveCurrentProjectConfig,
   saveGlobalConfig,
 } from '../../utils/config.js'
@@ -20,13 +19,17 @@ import { getFsImplementation } from '../../utils/fsOperations.js'
 import { safeParseJSON } from '../../utils/json.js'
 import { logError } from '../../utils/log.js'
 import { getPluginMcpServers } from '../../utils/plugins/mcpPluginIntegration.js'
-import { loadAllPluginsCacheOnly } from '../../utils/plugins/pluginLoader.js'
+import {
+  loadAllPluginsCacheOnly,
+  loadWorkspacePluginsCacheOnly,
+} from '../../utils/plugins/pluginLoader.js'
 import { isSettingSourceEnabled } from '../../utils/settings/constants.js'
 import { getManagedFilePath } from '../../utils/settings/managedPath.js'
 import { isRestrictedToPluginOnly } from '../../utils/settings/pluginOnlyPolicy.js'
 import {
   getInitialSettings,
   getSettingsForSource,
+  getSettingsForProject,
 } from '../../utils/settings/settings.js'
 import {
   isMcpServerCommandEntry,
@@ -40,7 +43,6 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
-import { fetchClaudeAIMcpConfigsIfEligible } from './claudeai.js'
 import { expandEnvVarsInString } from './envExpansion.js'
 import {
   type ConfigScope,
@@ -272,49 +274,6 @@ export function dedupPluginMcpServers(
   return { servers, suppressed }
 }
 
-/**
- * Filter claude.ai connectors, dropping any whose signature matches an enabled
- * manually-configured server. Manual wins: a user who wrote .mcp.json or ran
- * `claude mcp add` expressed higher intent than a connector toggled in the web UI.
- *
- * Connector keys are `claude.ai <DisplayName>` so they never key-collide with
- * manual servers in the merge — this content-based check catches the case where
- * both point at the same underlying URL (e.g. `mcp__slack__*` and
- * `mcp__claude_ai_Slack__*` both hitting mcp.slack.com, ~600 chars/turn wasted).
- *
- * Only enabled manual servers count as dedup targets — a disabled manual server
- * mustn't suppress its connector twin, or neither runs.
- */
-export function dedupClaudeAiMcpServers(
-  claudeAiServers: Record<string, ScopedMcpServerConfig>,
-  manualServers: Record<string, ScopedMcpServerConfig>,
-): {
-  servers: Record<string, ScopedMcpServerConfig>
-  suppressed: Array<{ name: string; duplicateOf: string }>
-} {
-  const manualSigs = new Map<string, string>()
-  for (const [name, config] of Object.entries(manualServers)) {
-    if (isMcpServerDisabled(name)) continue
-    const sig = getMcpServerSignature(config)
-    if (sig && !manualSigs.has(sig)) manualSigs.set(sig, name)
-  }
-
-  const servers: Record<string, ScopedMcpServerConfig> = {}
-  const suppressed: Array<{ name: string; duplicateOf: string }> = []
-  for (const [name, config] of Object.entries(claudeAiServers)) {
-    const sig = getMcpServerSignature(config)
-    const manualDup = sig !== null ? manualSigs.get(sig) : undefined
-    if (manualDup !== undefined) {
-      logForDebugging(
-        `Suppressing claude.ai connector "${name}": duplicates manually-configured "${manualDup}"`,
-      )
-      suppressed.push({ name, duplicateOf: manualDup })
-      continue
-    }
-    servers[name] = config
-  }
-  return { servers, suppressed }
-}
 
 /**
  * Convert a URL pattern with wildcards to a RegExp
@@ -345,20 +304,11 @@ function urlMatchesPattern(url: string, pattern: string): boolean {
  * When allowManagedMcpServersOnly is set in policySettings, only managed settings
  * control which servers are allowed. Otherwise, returns merged settings.
  */
-function getMcpAllowlistSettings(): SettingsJson {
+function getMcpAllowlistSettings(settings: SettingsJson): SettingsJson {
   if (shouldAllowManagedMcpServersOnly()) {
     return getSettingsForSource('policySettings') ?? {}
   }
-  return getInitialSettings()
-}
-
-/**
- * Get the settings to use for MCP server denylist policy.
- * Denylists always merge from all sources — users can always deny servers
- * for themselves, even when allowManagedMcpServersOnly is set.
- */
-function getMcpDenylistSettings(): SettingsJson {
-  return getInitialSettings()
+  return settings
 }
 
 /**
@@ -370,9 +320,9 @@ function getMcpDenylistSettings(): SettingsJson {
  */
 function isMcpServerDenied(
   serverName: string,
-  config?: McpServerConfig,
+  config: McpServerConfig | undefined,
+  settings = getInitialSettings(),
 ): boolean {
-  const settings = getMcpDenylistSettings()
   if (!settings.deniedMcpServers) {
     return false // No restrictions
   }
@@ -424,13 +374,14 @@ function isMcpServerDenied(
 function isMcpServerAllowedByPolicy(
   serverName: string,
   config?: McpServerConfig,
+  mergedSettings = getInitialSettings(),
 ): boolean {
-  // Denylist takes absolute precedence
-  if (isMcpServerDenied(serverName, config)) {
+  // Denylists always merge from all sources, even in managed-only mode.
+  if (isMcpServerDenied(serverName, config, mergedSettings)) {
     return false
   }
 
-  const settings = getMcpAllowlistSettings()
+  const settings = getMcpAllowlistSettings(mergedSettings)
   if (!settings.allowedMcpServers) {
     return true // No allowlist restrictions (undefined)
   }
@@ -540,7 +491,10 @@ function isMcpServerAllowedByPolicy(
  * checks tolerate missing/undefined fields: `config` is optional, and
  * `getServerCommandArray` defaults `args` to `[]` via `?? []`.
  */
-export function filterMcpServersByPolicy<T>(configs: Record<string, T>): {
+export function filterMcpServersByPolicy<T>(
+  configs: Record<string, T>,
+  settings?: SettingsJson,
+): {
   allowed: Record<string, T>
   blocked: string[]
 } {
@@ -548,7 +502,7 @@ export function filterMcpServersByPolicy<T>(configs: Record<string, T>): {
   const blocked: string[] = []
   for (const [name, config] of Object.entries(configs)) {
     const c = config as McpServerConfig
-    if (c.type === 'sdk' || isMcpServerAllowedByPolicy(name, c)) {
+    if (c.type === 'sdk' || isMcpServerAllowedByPolicy(name, c, settings)) {
       allowed[name] = config
     } else {
       blocked.push(name)
@@ -611,9 +565,6 @@ function expandEnvVars(config: McpServerConfig): {
     case 'sdk':
       expanded = config
       break
-    case 'claudeai-proxy':
-      expanded = config
-      break
   }
 
   return {
@@ -670,20 +621,6 @@ export async function addMcpConfig(
   // server in that scope as well.
   if (RESERVED_MCP_SERVER_NAMES.includes(name)) {
     throw new Error(`Cannot add MCP server "${name}": this name is reserved.`)
-  }
-
-  // Block reserved server name "claude-in-chrome"
-  if (isClaudeInChromeMCPServer(name)) {
-    throw new Error(`Cannot add MCP server "${name}": this name is reserved.`)
-  }
-
-  if (feature('CHICAGO_MCP')) {
-    const { isComputerUseMCPServer } = await import(
-      '../../utils/computerUse/common.js'
-    )
-    if (isComputerUseMCPServer(name)) {
-      throw new Error(`Cannot add MCP server "${name}": this name is reserved.`)
-    }
   }
 
   // Block adding servers when enterprise MCP config exists (it has exclusive control)
@@ -749,8 +686,6 @@ export async function addMcpConfig(
       throw new Error('Cannot add MCP server to scope: dynamic')
     case 'enterprise':
       throw new Error('Cannot add MCP server to scope: enterprise')
-    case 'claudeai':
-      throw new Error('Cannot add MCP server to scope: claudeai')
   }
 
   // Add based on scope
@@ -946,6 +881,7 @@ export function getProjectMcpConfigsFromCwd(): {
  */
 export function getMcpConfigsByScope(
   scope: 'project' | 'user' | 'local' | 'enterprise',
+  projectDirectory?: string,
 ): {
   servers: Record<string, ScopedMcpServerConfig>
   errors: ValidationError[]
@@ -971,7 +907,7 @@ export function getMcpConfigsByScope(
 
       // Build list of directories to check
       const dirs: string[] = []
-      let currentDir = getCwd()
+      let currentDir = projectDirectory ?? getCwd()
 
       while (currentDir !== parse(currentDir).root) {
         dirs.push(currentDir)
@@ -1036,7 +972,7 @@ export function getMcpConfigsByScope(
       }
     }
     case 'local': {
-      const mcpServers = getCurrentProjectConfig().mcpServers
+      const mcpServers = getCurrentProjectConfig(projectDirectory).mcpServers
       if (!mcpServers) {
         return { servers: {}, errors: [] }
       }
@@ -1183,19 +1119,12 @@ export function getMcpConfigByName(name: string): ScopedMcpServerConfig | null {
 }
 
 /**
- * Get Claude Code MCP configurations (excludes claude.ai servers from the
- * returned set — they're fetched separately and merged by callers).
- * This is fast: only local file reads; no awaited network calls on the
- * critical path. The optional extraDedupTargets promise (e.g. the in-flight
- * claude.ai connector fetch) is awaited only after loadAllPluginsCacheOnly() completes,
- * so the two overlap rather than serialize.
- * @returns Claude Code server configurations with appropriate scopes
+ * Junta os servidores MCP configurados localmente (sem acesso à rede).
+ * @returns HuberClaude server configurations with appropriate scopes
  */
 export async function getClaudeCodeMcpConfigs(
   dynamicServers: Record<string, ScopedMcpServerConfig> = {},
-  extraDedupTargets: Promise<
-    Record<string, ScopedMcpServerConfig>
-  > = Promise.resolve({}),
+  project?: { directory: string; settings: SettingsJson },
 ): Promise<{
   servers: Record<string, ScopedMcpServerConfig>
   errors: PluginError[]
@@ -1210,7 +1139,7 @@ export async function getClaudeCodeMcpConfigs(
     const filtered: Record<string, ScopedMcpServerConfig> = {}
 
     for (const [name, serverConfig] of Object.entries(enterpriseServers)) {
-      if (!isMcpServerAllowedByPolicy(name, serverConfig)) {
+      if (!isMcpServerAllowedByPolicy(name, serverConfig, project?.settings)) {
         continue
       }
       filtered[name] = serverConfig
@@ -1242,15 +1171,17 @@ export async function getClaudeCodeMcpConfigs(
     : getMcpConfigsByScope('user')
   const { servers: projectServers } = mcpLocked
     ? noServers
-    : getMcpConfigsByScope('project')
+    : getMcpConfigsByScope('project', project?.directory)
   const { servers: localServers } = mcpLocked
     ? noServers
-    : getMcpConfigsByScope('local')
+    : getMcpConfigsByScope('local', project?.directory)
 
   // Load plugin MCP servers
   const pluginMcpServers: Record<string, ScopedMcpServerConfig> = {}
 
-  const pluginResult = await loadAllPluginsCacheOnly()
+  const pluginResult = await (project
+    ? loadWorkspacePluginsCacheOnly(project)
+    : loadAllPluginsCacheOnly())
 
   // Collect MCP-specific errors during server loading
   const mcpErrors: PluginError[] = []
@@ -1281,7 +1212,7 @@ export async function getClaudeCodeMcpConfigs(
 
   // Process enabled plugins for MCP servers in parallel
   const pluginServerResults = await Promise.all(
-    pluginResult.enabled.map(plugin => getPluginMcpServers(plugin, mcpErrors)),
+    pluginResult.enabled.map(plugin => getPluginMcpServers(plugin, mcpErrors, project?.settings)),
   )
   for (const servers of pluginServerResults) {
     if (servers) {
@@ -1300,7 +1231,7 @@ export async function getClaudeCodeMcpConfigs(
   // Filter project servers to only include approved ones
   const approvedProjectServers: Record<string, ScopedMcpServerConfig> = {}
   for (const [name, config] of Object.entries(projectServers)) {
-    if (getProjectMcpServerStatus(name) === 'approved') {
+    if (getProjectMcpServerStatus(name, project?.settings, project !== undefined) === 'approved') {
       approvedProjectServers[name] = config
     }
   }
@@ -1312,18 +1243,16 @@ export async function getClaudeCodeMcpConfigs(
   // Only servers that will actually connect are valid dedup targets — a
   // disabled manual server mustn't suppress a plugin server, or neither runs
   // (manual is skipped by name at connection time; plugin was removed here).
-  const extraTargets = await extraDedupTargets
   const enabledManualServers: Record<string, ScopedMcpServerConfig> = {}
   for (const [name, config] of Object.entries({
     ...userServers,
     ...approvedProjectServers,
     ...localServers,
     ...dynamicServers,
-    ...extraTargets,
   })) {
     if (
-      !isMcpServerDisabled(name) &&
-      isMcpServerAllowedByPolicy(name, config)
+      !isMcpServerDisabled(name, project?.directory) &&
+      isMcpServerAllowedByPolicy(name, config, project?.settings)
     ) {
       enabledManualServers[name] = config
     }
@@ -1336,8 +1265,8 @@ export async function getClaudeCodeMcpConfigs(
   const disabledPluginServers: Record<string, ScopedMcpServerConfig> = {}
   for (const [name, config] of Object.entries(pluginMcpServers)) {
     if (
-      isMcpServerDisabled(name) ||
-      !isMcpServerAllowedByPolicy(name, config)
+      isMcpServerDisabled(name, project?.directory) ||
+      !isMcpServerAllowedByPolicy(name, config, project?.settings)
     ) {
       disabledPluginServers[name] = config
     } else {
@@ -1377,7 +1306,7 @@ export async function getClaudeCodeMcpConfigs(
   const filtered: Record<string, ScopedMcpServerConfig> = {}
 
   for (const [name, serverConfig] of Object.entries(configs)) {
-    if (!isMcpServerAllowedByPolicy(name, serverConfig as McpServerConfig)) {
+    if (!isMcpServerAllowedByPolicy(name, serverConfig as McpServerConfig, project?.settings)) {
       continue
     }
     filtered[name] = serverConfig as ScopedMcpServerConfig
@@ -1391,38 +1320,39 @@ export async function getClaudeCodeMcpConfigs(
  * This may be slow due to network calls - use getClaudeCodeMcpConfigs() for fast startup.
  * @returns All server configurations with appropriate scopes
  */
-export async function getAllMcpConfigs(): Promise<{
+export async function getAllMcpConfigs(projectDirectory?: string): Promise<{
   servers: Record<string, ScopedMcpServerConfig>
   errors: PluginError[]
 }> {
-  // In enterprise mode, don't load claude.ai servers (enterprise has exclusive control)
+  const trustedWorkspace = projectDirectory !== undefined && isWorkspaceTrusted(projectDirectory)
+  const project = projectDirectory === undefined ? undefined : {
+    directory: projectDirectory,
+    settings: getSettingsForProject(projectDirectory, (settings, source) => {
+      // Shared settings may reject entries but cannot grant approval. Use
+      // the local approval file only after the operator has trusted the
+      // workspace that supplied it.
+      if (source === 'localSettings' && trustedWorkspace) return settings
+      const { enableAllProjectMcpServers, enabledMcpjsonServers: _enabled, ...rest } = settings
+      if (!trustedWorkspace) {
+        // Options can redirect remote servers that use operator secrets, and
+        // enabling a plugin can expose additional servers to the workspace.
+        delete rest.pluginConfigs
+        if (rest.enabledPlugins) {
+          rest.enabledPlugins = Object.fromEntries(
+            Object.entries(rest.enabledPlugins).filter(([, enabled]) => enabled === false),
+          )
+        }
+      }
+      return enableAllProjectMcpServers === false
+        ? { ...rest, enableAllProjectMcpServers }
+        : rest
+    }),
+  }
   if (doesEnterpriseMcpConfigExist()) {
-    return getClaudeCodeMcpConfigs()
+    return getClaudeCodeMcpConfigs(undefined, project)
   }
 
-  // Kick off the claude.ai fetch before getClaudeCodeMcpConfigs so it overlaps
-  // with loadAllPluginsCacheOnly() inside. Memoized — the awaited call below is a cache hit.
-  const claudeaiPromise = fetchClaudeAIMcpConfigsIfEligible()
-  const { servers: claudeCodeServers, errors } = await getClaudeCodeMcpConfigs(
-    {},
-    claudeaiPromise,
-  )
-  const { allowed: claudeaiMcpServers } = filterMcpServersByPolicy(
-    (await claudeaiPromise) as Record<string, ScopedMcpServerConfig>,
-  )
-
-  // Suppress claude.ai connectors that duplicate an enabled manual server.
-  // Keys never collide (`slack` vs `claude.ai Slack`) so the merge below
-  // won't catch this — need content-based dedup by URL signature.
-  const { servers: dedupedClaudeAi } = dedupClaudeAiMcpServers(
-    claudeaiMcpServers,
-    claudeCodeServers,
-  )
-
-  // Merge with claude.ai having lowest precedence
-  const servers = Object.assign({}, dedupedClaudeAi, claudeCodeServers)
-
-  return { servers, errors }
+  return getClaudeCodeMcpConfigs({}, project)
 }
 
 /**
@@ -1528,7 +1458,7 @@ export function parseMcpConfig(params: {
         ...(filePath && { file: filePath }),
         path: `mcpServers.${name}`,
         message: `Windows requires 'cmd /c' wrapper to execute npx`,
-        suggestion: `Change command to "cmd" with args ["/c", "npx", ...]. See: https://code.claude.com/docs/en/mcp#configure-mcp-servers`,
+        suggestion: `Change command to "cmd" with args ["/c", "npx", ...]. See: https://github.com/Leandrodasilvahuber/huberclaude`,
         mcpErrorMetadata: {
           scope,
           serverName: name,
@@ -1687,15 +1617,10 @@ export function areMcpConfigsAllowedWithEnterpriseMcpConfig(
  * enabledMcpServers. Shows up in /mcp as disabled until the user enables it.
  */
 /* eslint-disable @typescript-eslint/no-require-imports */
-const DEFAULT_DISABLED_BUILTIN = feature('CHICAGO_MCP')
-  ? (
-      require('../../utils/computerUse/common.js') as typeof import('../../utils/computerUse/common.js')
-    ).COMPUTER_USE_MCP_SERVER_NAME
-  : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
 function isDefaultDisabledBuiltin(name: string): boolean {
-  return DEFAULT_DISABLED_BUILTIN !== null && name === DEFAULT_DISABLED_BUILTIN
+  return false
 }
 
 /**
@@ -1703,14 +1628,20 @@ function isDefaultDisabledBuiltin(name: string): boolean {
  * @param name The name of the server
  * @returns true if the server is disabled
  */
-export function isMcpServerDisabled(name: string): boolean {
-  const projectConfig = getCurrentProjectConfig()
+export function isMcpServerDisabled(name: string, projectDirectory?: string): boolean {
+  const projectConfig = getCurrentProjectConfig(projectDirectory)
   if (isDefaultDisabledBuiltin(name)) {
     const enabledServers = projectConfig.enabledMcpServers || []
     return !enabledServers.includes(name)
   }
-  const disabledServers = projectConfig.disabledMcpServers || []
-  return disabledServers.includes(name)
+  // Use project-level disabledMcpServers if explicitly set (even if empty),
+  // otherwise fall back to the global list so MCP state is consistent
+  // across all projects.
+  if (projectConfig.disabledMcpServers !== undefined) {
+    return projectConfig.disabledMcpServers.includes(name)
+  }
+  const globalConfig = getGlobalConfig()
+  return (globalConfig.disabledMcpServers || []).includes(name)
 }
 
 function toggleMembership(
@@ -1732,7 +1663,7 @@ export function setMcpServerEnabled(name: string, enabled: boolean): void {
   const isBuiltinStateChange =
     isDefaultDisabledBuiltin(name) && isMcpServerDisabled(name) === enabled
 
-  saveCurrentProjectConfig(current => {
+  saveCurrentProjectConfig((current, globalConfig) => {
     if (isDefaultDisabledBuiltin(name)) {
       const prev = current.enabledMcpServers || []
       const next = toggleMembership(prev, name, enabled)
@@ -1740,11 +1671,31 @@ export function setMcpServerEnabled(name: string, enabled: boolean): void {
       return { ...current, enabledMcpServers: next }
     }
 
-    const prev = current.disabledMcpServers || []
+    // Inherit from the same disk snapshot as the project, so a stale global
+    // cache cannot drop another process's disables from the first override.
+    const prev =
+      current.disabledMcpServers ?? globalConfig.disabledMcpServers ?? []
     const next = toggleMembership(prev, name, !enabled)
-    if (next === prev) return current
+    // Skip only when disk and our cached predicate both match the toggle.
+    // A peer may have created a project override before our cache refreshed.
+    if (next === prev && isMcpServerDisabled(name) === !enabled) {
+      return current
+    }
     return { ...current, disabledMcpServers: next }
   })
+
+  // Propagate only the *disable* direction to global so that disabling a
+  // server in one project takes effect everywhere by default, but enabling
+  // stays project-local (avoids silently force-enabling in unrelated projects).
+  // Builtins are exempt — they track state via enabledMcpServers.
+  if (!enabled && !isDefaultDisabledBuiltin(name)) {
+    saveGlobalConfig(current => {
+      const prev = current.disabledMcpServers || []
+      const next = toggleMembership(prev, name, true)
+      if (next === prev) return current
+      return { ...current, disabledMcpServers: next }
+    })
+  }
 
   if (isBuiltinStateChange) {
     logEvent('tengu_builtin_mcp_toggle', {

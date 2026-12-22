@@ -99,6 +99,9 @@ const JSON_REPAIR_SUFFIXES = [
   '}', '"}', ']}', '"]}', '}}', '"}}', ']}}', '"]}}', '"]}]}', '}]}',
 ]
 
+
+
+
 export function convertOpenAIStreamUsage(
   usage: Record<string, unknown> | undefined,
 ): Partial<AnthropicUsage> | undefined {
@@ -110,7 +113,6 @@ export async function* openaiStreamToAnthropic(
   response: Response,
   model: string,
   signal: AbortSignal | undefined,
-  isOllama: boolean,
   requestUrl: string | undefined,
   dependencies: StreamConversionDependencies,
 ): AsyncGenerator<AnthropicStreamEvent> {
@@ -156,18 +158,20 @@ export async function* openaiStreamToAnthropic(
   const thinkFilter = createThinkTagFilter()
   let lastStopReason: 'tool_use' | 'max_tokens' | 'end_turn' | null = null
   let hasEmittedFinalUsage = false
+  // Most recent non-empty usage seen on any chunk; used when the terminal
+  // message_delta has to be emitted after the loop instead of on the
+  // finish_reason chunk.
+  let lastStreamUsage: Partial<AnthropicUsage> | undefined
+  const ZERO_USAGE: Partial<AnthropicUsage> = {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+  }
   let protocolComplete = false
   let providerTerminalObserved = false
   let readerFailed = false
   let hasProcessedFinishReason = false
-  // Accumulated text for Ollama text-based tool call fallback parsing (#1053)
-  let accumulatedText = ''
-  // Use the resolved value threaded from the call site (resolveProviderRequest)
-  // rather than re-reading env vars inside the generator.
-  const isOllamaStream = isOllama
-  // Buffer Ollama text deltas so raw tool-call JSON is never emitted as text_delta
-  // before extraction at finish_reason=stop (P2 fix for #1053).
-  let ollamaTextBuffer = ''
   const streamState = createStreamState()
   let bufferedRawToolCallsText: string | null = null
   // XML tool-call fallback (GLM/Qwen-style `<tool_call><function=…>` emitted as
@@ -406,8 +410,7 @@ export async function* openaiStreamToAnthropic(
     if (
       activeToolCalls.size > 0 ||
       bufferedRawToolCallsText !== null ||
-      xmlToolCallText !== null ||
-      (isOllamaStream && parseTextToolCalls(accumulatedText).calls.length > 0)
+      xmlToolCallText !== null
     ) {
       throw new Error('OpenAI-compatible stream ended before a tool call completed')
     }
@@ -427,10 +430,6 @@ export async function* openaiStreamToAnthropic(
       yield* emitTextDelta(xmlHoldback)
       xmlHoldback = ''
     }
-    if (ollamaTextBuffer) {
-      yield* emitTextDelta(ollamaTextBuffer)
-      ollamaTextBuffer = ''
-    }
     if (hasEmittedContentStart) {
       yield* closeActiveContentBlock()
     }
@@ -439,6 +438,7 @@ export async function* openaiStreamToAnthropic(
     yield {
       type: 'message_delta',
       delta: { stop_reason: lastStopReason, stop_sequence: null },
+      usage: lastStreamUsage ?? ZERO_USAGE,
     }
   }
 
@@ -495,14 +495,18 @@ export async function* openaiStreamToAnthropic(
       throwIfStreamAborted(signal)
       const trimmed = line.trim()
       if (!trimmed) continue
-      if (trimmed === 'data: [DONE]') {
+      // The space after `data:` is optional in SSE.
+      const data = trimmed.startsWith('data:')
+        ? trimmed.slice(5).replace(/^ /, '')
+        : undefined
+      if (data === '[DONE]') {
         streamTrace.recordControl()
         // `[DONE]` is protocol completion; do not wait for a transport EOF.
         // Leave streamComplete false so finally cancels an unread response body.
         protocolComplete = true
         break
       }
-      if (!trimmed.startsWith('data: ')) {
+      if (data === undefined) {
         if (trimmed.startsWith(':') || trimmed.startsWith('event:')) {
           streamTrace.recordControl()
         } else {
@@ -513,7 +517,7 @@ export async function* openaiStreamToAnthropic(
 
       let chunk: OpenAIStreamChunk
       try {
-        const parsed: unknown = JSON.parse(trimmed.slice(6))
+        const parsed: unknown = JSON.parse(data)
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           streamTrace.recordIgnored()
         } else {
@@ -552,6 +556,9 @@ export async function* openaiStreamToAnthropic(
       }
 
       const chunkUsage = convertOpenAIStreamUsage(chunk.usage)
+      if (chunkUsage) {
+        lastStreamUsage = chunkUsage
+      }
 
       for (const choice of chunk.choices ?? []) {
         throwIfStreamAborted(signal)
@@ -589,13 +596,7 @@ export async function* openaiStreamToAnthropic(
             hasClosedThinking = true
           }
 
-          accumulatedText += delta.content
-          if (isOllamaStream) {
-            const visible = thinkFilter.feed(delta.content)
-            if (visible) {
-              ollamaTextBuffer += visible
-            }
-          } else if (xmlToolCallText !== null) {
+          if (xmlToolCallText !== null) {
             // Inside an XML tool-call region — buffer, emit nothing visible.
             xmlToolCallText += delta.content
           } else if (
@@ -673,28 +674,6 @@ export async function* openaiStreamToAnthropic(
                 yield { type: 'content_block_stop', index: contentBlockIndex }
                 contentBlockIndex++
                 hasClosedThinking = true
-              }
-              // Flush buffered Ollama text before processing the tool call.
-              // Must run before hasEmittedContentStart check because for Ollama
-              // streams the text block may not have been opened yet (we buffer
-              // instead of emitting during the streaming phase).
-              if (isOllamaStream && ollamaTextBuffer) {
-                if (!hasEmittedContentStart) {
-                  throwIfStreamAborted(signal)
-                  yield {
-                    type: 'content_block_start',
-                    index: contentBlockIndex,
-                    content_block: { type: 'text', text: '' },
-                  }
-                  hasEmittedContentStart = true
-                }
-                throwIfStreamAborted(signal)
-                yield {
-                  type: 'content_block_delta',
-                  index: contentBlockIndex,
-                  delta: { type: 'text_delta', text: ollamaTextBuffer },
-                }
-                ollamaTextBuffer = ''
               }
               if (hasEmittedContentStart) {
                 yield* closeActiveContentBlock()
@@ -786,106 +765,10 @@ export async function* openaiStreamToAnthropic(
             contentBlockIndex++
             hasClosedThinking = true
           }
-          // Ollama text-based tool call fallback (#1053):
-          // Must run before closeActiveContentBlock so the text buffer can be flushed
-          // with tool-call JSON stripped (P2). Ollama models emit tool calls as raw
-          // JSON text; scan accumulated text on any terminal finish reason with no
-          // API tool calls. finish_reason is mutated to 'tool_calls' only for 'stop'
-          // so the JSON fallback remains scoped to normal completions.
-          const OLLAMA_TERMINAL_REASONS = new Set(['stop', 'length', 'content_filter', 'safety'])
-          const isTerminalOllamaFinish =
-            OLLAMA_TERMINAL_REASONS.has(choice.finish_reason ?? '') &&
-            activeToolCalls.size === 0 &&
-            isOllamaStream
-          const originalFinishReason = choice.finish_reason
-          let ollamaClosedContentBlock = false
-          if (isTerminalOllamaFinish) {
-            const { calls: textToolCalls, toolCallRanges } = parseTextToolCalls(accumulatedText)
-            if (textToolCalls.length > 0) {
-              ollamaClosedContentBlock = true
-              // Compute visible prose (tool-call JSON stripped, think-tags removed).
-              // Use accumulatedText (raw) as source because toolCallRanges are relative to it.
-              const stripped = stripRanges(accumulatedText, toolCallRanges).trim()
-              const strippedVisible = stripThinkTags(stripped).trim()
-              if (hasEmittedContentStart) {
-                // Text block was already open — emit stripped prose then close it.
-                if (strippedVisible) {
-                  throwIfStreamAborted(signal)
-                  yield {
-                    type: 'content_block_delta',
-                    index: contentBlockIndex,
-                    delta: { type: 'text_delta', text: strippedVisible },
-                  }
-                }
-                yield* closeActiveContentBlock()
-              } else if (strippedVisible) {
-                // Text was buffered (Ollama path, hasEmittedContentStart === false).
-                // Open a text block, emit the visible prose before the tool call, close it.
-                throwIfStreamAborted(signal)
-                yield {
-                  type: 'content_block_start',
-                  index: contentBlockIndex,
-                  content_block: { type: 'text', text: '' },
-                }
-                hasEmittedContentStart = true
-                throwIfStreamAborted(signal)
-                yield {
-                  type: 'content_block_delta',
-                  index: contentBlockIndex,
-                  delta: { type: 'text_delta', text: strippedVisible },
-                }
-                yield* closeActiveContentBlock()
-              }
-              for (const tc of textToolCalls) {
-                throwIfStreamAborted(signal)
-                const toolBlockIndex = contentBlockIndex
-                yield {
-                  type: 'content_block_start',
-                  index: toolBlockIndex,
-                  content_block: { type: 'tool_use', id: tc.id, name: tc.name, input: {} },
-                }
-                contentBlockIndex++
-                throwIfStreamAborted(signal)
-                yield {
-                  type: 'content_block_delta',
-                  index: toolBlockIndex,
-                  delta: { type: 'input_json_delta', partial_json: JSON.stringify(tc.arguments) },
-                }
-                throwIfStreamAborted(signal)
-                yield { type: 'content_block_stop', index: toolBlockIndex }
-              }
-              // Only remap finish_reason to 'tool_calls' for the normal stop case;
-              // non-stop terminal reasons keep their original reason.
-              if (originalFinishReason === 'stop') {
-                choice.finish_reason = 'tool_calls'
-              }
-            } else if (ollamaTextBuffer) {
-              // No tool calls — flush the buffered text before the normal close below.
-              // Open a text block first if one is not already open (guards the edge case
-              // where hasEmittedContentStart is false but the buffer has content).
-              if (!hasEmittedContentStart) {
-                throwIfStreamAborted(signal)
-                yield {
-                  type: 'content_block_start',
-                  index: contentBlockIndex,
-                  content_block: { type: 'text', text: '' },
-                }
-                hasEmittedContentStart = true
-              }
-              throwIfStreamAborted(signal)
-              yield {
-                type: 'content_block_delta',
-                index: contentBlockIndex,
-                delta: { type: 'text_delta', text: ollamaTextBuffer },
-              }
-            }
-          }
-
-          // XML tool-call fallback for non-Ollama OpenAI-compatible providers
-          // (GLM/Qwen emit `<tool_call><function=…>` as text). Mirror the Ollama
-          // path: convert buffered XML to tool_use blocks and strip the raw XML.
+          // XML tool-call fallback for OpenAI-compatible providers
+          // (GLM/Qwen emit `<tool_call><function=…>` as text). Convert buffered XML to tool_use blocks and strip the raw XML.
           let xmlClosedContentBlock = false
-          if (!isOllamaStream && xmlToolCallText !== null) {
+          if (xmlToolCallText !== null) {
             const buffered = xmlToolCallText
             xmlToolCallText = null
             const { calls, toolCallRanges } = parseXmlToolCalls(
@@ -923,7 +806,7 @@ export async function* openaiStreamToAnthropic(
                 throwIfStreamAborted(signal)
                 yield { type: 'content_block_stop', index: toolBlockIndex }
               }
-              if (originalFinishReason === 'stop') {
+              if (choice.finish_reason === 'stop') {
                 choice.finish_reason = 'tool_calls'
               }
             } else {
@@ -932,13 +815,13 @@ export async function* openaiStreamToAnthropic(
               // Emit it verbatim so nothing is lost.
               yield* emitTextDelta(buffered)
             }
-          } else if (!isOllamaStream && xmlHoldback) {
+          } else if (xmlHoldback) {
             // A trailing partial opener that never completed is just text.
             yield* emitTextDelta(xmlHoldback)
             xmlHoldback = ''
           }
 
-          // Flush bufferedRawToolCallsText for non-Ollama providers
+          // Flush bufferedRawToolCallsText for providers
           const parsedBufferedToolCalls = bufferedRawToolCallsText
             ? parseRawToolCallsRequestedText(bufferedRawToolCallsText)
             : null
@@ -950,9 +833,9 @@ export async function* openaiStreamToAnthropic(
             bufferedRawToolCallsText = null
           }
 
-          // Close any open content blocks (skipped when the Ollama or XML
+          // Close any open content blocks (skipped when the XML
           // fallback already closed it above)
-          if (hasEmittedContentStart && !ollamaClosedContentBlock && !xmlClosedContentBlock) {
+          if (hasEmittedContentStart && !xmlClosedContentBlock) {
             yield* closeActiveContentBlock()
           }
           // Close active tool calls
@@ -1079,12 +962,17 @@ export async function* openaiStreamToAnthropic(
           lastStopReason = stopReason
 
           throwIfStreamAborted(signal)
-          yield {
-            type: 'message_delta',
-            delta: { stop_reason: stopReason, stop_sequence: null },
-            ...(chunkUsage ? { usage: chunkUsage } : {}),
-          }
+          // Only close the message here when usage is already available.
+          // When the provider delivers usage on a later chunk, defer the
+          // delta so every message_delta carries a usage object — SDK
+          // consumers (Agent SDK / Claudian) read event.usage unguarded and
+          // real HuberClaude never emits a usage-less message_delta.
           if (chunkUsage) {
+            yield {
+              type: 'message_delta',
+              delta: { stop_reason: stopReason, stop_sequence: null },
+              usage: chunkUsage,
+            }
             hasEmittedFinalUsage = true
           }
         }
@@ -1127,6 +1015,16 @@ export async function* openaiStreamToAnthropic(
       }
     }
       if (protocolComplete) break
+    }
+    // Deferred terminal delta: emitted when the finish_reason chunk carried
+    // no usage and none of the per-chunk paths above closed the message.
+    if (lastStopReason !== null && !hasEmittedFinalUsage) {
+      throwIfStreamAborted(signal)
+      yield {
+        type: 'message_delta',
+        delta: { stop_reason: lastStopReason, stop_sequence: null },
+        usage: lastStreamUsage ?? ZERO_USAGE,
+      }
     }
     yield* finalizeIncompleteStream()
   } catch (error) {

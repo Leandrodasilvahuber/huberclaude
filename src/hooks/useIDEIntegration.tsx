@@ -1,36 +1,27 @@
 import { c as _c } from "react-compiler-runtime";
 import { useEffect } from 'react';
-import type { ScopedMcpServerConfig } from '../services/mcp/types.js';
 import { getGlobalConfig } from '../utils/config.js';
 import { isEnvDefinedFalsy, isEnvTruthy } from '../utils/envUtils.js';
-import type { DetectedIDEInfo } from '../utils/ide.js';
-import { type IDEExtensionInstallationStatus, type IdeType, initializeIdeIntegration, isSupportedTerminal } from '../utils/ide.js';
-type UseIDEIntegrationProps = {
-  autoConnectIdeFlag?: boolean;
-  ideToInstallExtension: IdeType | null;
-  setDynamicMcpConfig: React.Dispatch<React.SetStateAction<Record<string, ScopedMcpServerConfig> | undefined>>;
-  setShowIdeOnboarding: React.Dispatch<React.SetStateAction<boolean>>;
-  setIDEInstallationState: React.Dispatch<React.SetStateAction<IDEExtensionInstallationStatus | null>>;
-};
+import { initializeIdeIntegration, isSupportedTerminal } from '../utils/ide.js';
 export function useIDEIntegration(t0) {
   const $ = _c(7);
   const {
     autoConnectIdeFlag,
     ideToInstallExtension,
     setDynamicMcpConfig,
-    setShowIdeOnboarding,
+    onShowIdeOnboarding,
     setIDEInstallationState
   } = t0;
   let t1;
   let t2;
-  if ($[0] !== autoConnectIdeFlag || $[1] !== ideToInstallExtension || $[2] !== setDynamicMcpConfig || $[3] !== setIDEInstallationState || $[4] !== setShowIdeOnboarding) {
+  if ($[0] !== autoConnectIdeFlag || $[1] !== ideToInstallExtension || $[2] !== setDynamicMcpConfig || $[3] !== setIDEInstallationState || $[4] !== onShowIdeOnboarding) {
     t1 = () => {
       const addIde = function addIde(ide) {
         if (!ide) {
           return;
         }
         const globalConfig = getGlobalConfig();
-        const autoConnectEnabled = (globalConfig.autoConnectIde || autoConnectIdeFlag || isSupportedTerminal() || process.env.CLAUDE_CODE_SSE_PORT || ideToInstallExtension || isEnvTruthy(process.env.CLAUDE_CODE_AUTO_CONNECT_IDE)) && !isEnvDefinedFalsy(process.env.CLAUDE_CODE_AUTO_CONNECT_IDE);
+        const autoConnectEnabled = (globalConfig.autoConnectIde || autoConnectIdeFlag || isSupportedTerminal() || process.env.OPENCLAUDE_SSE_PORT || ideToInstallExtension || isEnvTruthy(process.env.OPENCLAUDE_AUTO_CONNECT_IDE)) && !isEnvDefinedFalsy(process.env.OPENCLAUDE_AUTO_CONNECT_IDE);
         if (!autoConnectEnabled) {
           return;
         }
@@ -51,14 +42,14 @@ export function useIDEIntegration(t0) {
           };
         });
       };
-      initializeIdeIntegration(addIde, ideToInstallExtension, () => setShowIdeOnboarding(true), status => setIDEInstallationState(status));
+      initializeIdeIntegration(addIde, ideToInstallExtension, onShowIdeOnboarding, status => setIDEInstallationState(status));
     };
-    t2 = [autoConnectIdeFlag, ideToInstallExtension, setDynamicMcpConfig, setShowIdeOnboarding, setIDEInstallationState];
+    t2 = [autoConnectIdeFlag, ideToInstallExtension, setDynamicMcpConfig, onShowIdeOnboarding, setIDEInstallationState];
     $[0] = autoConnectIdeFlag;
     $[1] = ideToInstallExtension;
     $[2] = setDynamicMcpConfig;
     $[3] = setIDEInstallationState;
-    $[4] = setShowIdeOnboarding;
+    $[4] = onShowIdeOnboarding;
     $[5] = t1;
     $[6] = t2;
   } else {

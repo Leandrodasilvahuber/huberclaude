@@ -1,6 +1,6 @@
 import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
-import { relative } from 'path'
+import { relative, resolve } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
 import { addInvokedSkill } from '../bootstrap/state.js'
 import { asSessionId } from '../types/ids.js'
@@ -24,11 +24,7 @@ import {
   type FileHistorySnapshot,
 } from './fileHistory.js'
 import { logError } from './log.js'
-import { getAPIProvider } from './model/providers.js'
-import {
-  resolveOpenAIShimRuntimeContext,
-  usesAnthropicNativeMessageFormat,
-} from '../integrations/runtimeMetadata.js'
+import { resolveOpenAIShimRuntimeContext } from '../integrations/runtimeMetadata.js'
 import {
   createAssistantMessage,
   createUserMessage,
@@ -42,40 +38,26 @@ import {
 import { copyPlanForResume } from './plans.js'
 import { processSessionStartHooks } from './sessionStart.js'
 import {
-  buildConversationChain,
   checkResumeConsistency,
   getLastSessionLog,
   getSessionIdFromLog,
   isLiteLog,
   loadFullLog,
   loadMessageLogs,
-  loadTranscriptFile,
-  removeExtraFields,
 } from './sessionStorage.js'
 import { jsonStringify } from './slowOperations.js'
 import type { ContentReplacementRecord } from './toolResultStorage.js'
 import { isDangerousPermissionMode } from './permissions/PermissionMode.js'
+import { withCodeModeResumeActivation } from './sessionRestore.js'
 
 // Dead code elimination: internal-only tool names are conditionally required so
 // their strings don't leak into external builds. Static imports always bundle.
 /* eslint-disable @typescript-eslint/no-require-imports */
 const BRIEF_TOOL_NAME: string | null =
-  feature('KAIROS') || feature('KAIROS_BRIEF')
-    ? (
-        require('../tools/BriefTool/prompt.js') as typeof import('../tools/BriefTool/prompt.js')
-      ).BRIEF_TOOL_NAME
-    : null
+  null
 const LEGACY_BRIEF_TOOL_NAME: string | null =
-  feature('KAIROS') || feature('KAIROS_BRIEF')
-    ? (
-        require('../tools/BriefTool/prompt.js') as typeof import('../tools/BriefTool/prompt.js')
-      ).LEGACY_BRIEF_TOOL_NAME
-    : null
-const SEND_USER_FILE_TOOL_NAME: string | null = feature('KAIROS')
-  ? (
-      require('../tools/SendUserFileTool/prompt.js') as typeof import('../tools/SendUserFileTool/prompt.js')
-    ).SEND_USER_FILE_TOOL_NAME
-  : null
+  null
+const SEND_USER_FILE_TOOL_NAME: string | null = null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
 // Hard cap for reconstructed resume payloads before REPL boot. 8 MiB keeps
@@ -266,16 +248,7 @@ function shouldPreserveThinkingBlocksForProviderReplay(): boolean {
 export function stripThinkingBlocksIfProviderAllows(
   messages: NormalizedMessage[],
 ): NormalizedMessage[] {
-  const provider = getAPIProvider()
-  const isAnthropicNativeTransport = usesAnthropicNativeMessageFormat({
-    processEnv: process.env,
-    model: process.env.OPENAI_MODEL,
-    providerCategory: provider as NonNullable<
-      Parameters<typeof usesAnthropicNativeMessageFormat>[0]
-    >['providerCategory'],
-  })
-  const isThirdPartyProvider = provider !== 'foundry' && !isAnthropicNativeTransport
-  if (isThirdPartyProvider && !shouldPreserveThinkingBlocksForProviderReplay()) {
+  if (!shouldPreserveThinkingBlocksForProviderReplay()) {
     return stripThinkingBlocks(messages)
   }
   return messages
@@ -384,7 +357,14 @@ export function deserializeMessagesWithInterruptDetection(
       thinkingStripped,
     ) as NormalizedMessage[]
 
-    const internalState = detectTurnInterruption(filteredMessages)
+    // Virtual rows are audit provenance for inner REPL tool calls. They are
+    // stripped before the outer conversation reaches the model, so they must
+    // not decide whether the outer turn was interrupted. Keep them in
+    // filteredMessages for transcript restoration; only detection uses the
+    // outer view.
+    const internalState = detectTurnInterruption(
+      filteredMessages.filter(message => message.isVirtual !== true),
+    )
 
     // Transform mid-turn interruptions into interrupted_prompt by appending
     // a synthetic continuation message. This unifies both interruption kinds
@@ -648,50 +628,6 @@ export function restoreSkillStateFromMessages(messages: Message[]): void {
 }
 
 /**
- * Chain-walk a transcript jsonl by path.  Same sequence loadFullLog
- * runs internally — loadTranscriptFile → find newest non-sidechain
- * leaf → buildConversationChain → removeExtraFields — just starting
- * from an arbitrary path instead of the sid-derived one.
- *
- * leafUuids is populated by loadTranscriptFile as "uuids that no
- * other message's parentUuid points at" — the chain tips.  There can
- * be several (sidechains, orphans); newest non-sidechain is the main
- * conversation's end.
- */
-export async function loadMessagesFromJsonlPath(path: string): Promise<{
-  messages: SerializedMessage[]
-  sessionId: UUID | undefined
-  goal: LogOption['goal'] | undefined
-}> {
-  const {
-    messages: byUuid,
-    goalStates,
-    leafUuids,
-  } = await loadTranscriptFile(path)
-  let tip: (typeof byUuid extends Map<UUID, infer T> ? T : never) | null = null
-  let tipTs = 0
-  for (const m of byUuid.values()) {
-    if (m.isSidechain || !leafUuids.has(m.uuid)) continue
-    const ts = new Date(m.timestamp).getTime()
-    if (ts > tipTs) {
-      tipTs = ts
-      tip = m
-    }
-  }
-  if (!tip) return { messages: [], sessionId: undefined, goal: undefined }
-  const chain = buildConversationChain(byUuid, tip)
-  const sessionId = tip.sessionId as UUID | undefined
-  return {
-    messages: removeExtraFields(chain),
-    // Leaf's sessionId — forked sessions copy chain[0] from the source
-    // transcript, so the root retains the source session's ID. Matches
-    // loadFullLog's mostRecentLeaf.sessionId.
-    sessionId,
-    goal: sessionId ? goalStates.get(sessionId) : undefined,
-  }
-}
-
-/**
  * Loads a conversation for resume from various sources.
  * This is the centralized function for loading and deserializing conversations.
  *
@@ -724,6 +660,7 @@ export async function loadConversationForResume(
   customTitle?: string
   tag?: string
   mode?: 'coordinator' | 'normal'
+  codeMode?: boolean
   worktreeSession?: PersistedWorktreeSession | null
   prNumber?: number
   prUrl?: string
@@ -734,7 +671,6 @@ export async function loadConversationForResume(
 } | null> {
   try {
     let log: LogOption | null = null
-    let messages: Message[] | null = null
     let sessionId: UUID | undefined
     let goal: LogOption['goal'] | undefined
 
@@ -753,13 +689,9 @@ export async function loadConversationForResume(
           return !id || !skip.has(id)
         }) ?? null
     } else if (sourceJsonlFile) {
-      // --resume with a .jsonl path (cli/print.ts routes on suffix).
-      // Same chain walk as the sid branch below — only the starting
-      // path differs.
-      const loaded = await loadMessagesFromJsonlPath(sourceJsonlFile)
-      messages = loaded.messages
-      sessionId = loaded.sessionId
-      goal = loaded.goal
+      // Preserve metadata and the source directory so continuation appends
+      // to the selected transcript even when another runtime hashes cwd differently.
+      log = await loadFullLog(resolve(sourceJsonlFile))
     } else if (typeof source === 'string') {
       // Load specific session by ID
       log = await getLastSessionLog(source as UUID)
@@ -769,77 +701,86 @@ export async function loadConversationForResume(
       log = source
     }
 
-    if (!log && !messages) {
+    if (!log) {
       return null
     }
 
-    if (log) {
-      // Load full messages for lite logs
-      if (isLiteLog(log)) {
-        log = await loadFullLog(log)
-      }
+    // Load full messages for lite logs
+    if (isLiteLog(log)) {
+      log = await loadFullLog(log)
+    }
 
+    // Pin the narrowed non-null log for the closure below: TypeScript
+    // discards narrowing of mutable outer `let` variables inside closures.
+    const fullLog: LogOption = log
+
+    // Validate the mode contract and activate the transcript's mode around
+    // the fallible resume work. withCodeModeResumeActivation restores the
+    // prior conversation mode override if anything below fails, so the
+    // current conversation never inherits a failed resume's mode.
+    return await withCodeModeResumeActivation(fullLog.codeMode, async () => {
       // Determine sessionId first so we can pass it to copy functions
       if (!sessionId) {
-        sessionId = getSessionIdFromLog(log) as UUID
+        sessionId = getSessionIdFromLog(fullLog) as UUID
       }
-      goal = log.goal
+      goal = fullLog.goal
       // Pass the original session ID to ensure the plan slug is associated with
       // the session we're resuming, not the temporary session ID before resume
       if (sessionId) {
-        await copyPlanForResume(log, asSessionId(sessionId))
+        await copyPlanForResume(fullLog, asSessionId(sessionId))
       }
 
       // Copy file history for resume
-      void copyFileHistoryForResume(log)
+      void copyFileHistoryForResume(fullLog)
 
-      messages = log.messages
+      let messages: Message[] = fullLog.messages
       checkResumeConsistency(messages)
-    }
 
-    // Restore skill state from invoked_skills attachments before deserialization.
-    // This ensures skills survive multiple compaction cycles after resume.
-    restoreSkillStateFromMessages(messages!)
+      // Restore skill state from invoked_skills attachments before deserialization.
+      // This ensures skills survive multiple compaction cycles after resume.
+      restoreSkillStateFromMessages(messages)
 
-    // Deserialize messages to handle unresolved tool uses and ensure proper format
-    const deserialized = deserializeMessagesWithInterruptDetection(messages!)
-    messages = deserialized.messages
+      // Deserialize messages to handle unresolved tool uses and ensure proper format
+      const deserialized = deserializeMessagesWithInterruptDetection(messages)
+      messages = deserialized.messages
 
-    // Reject oversized resumes before running side-effectful resume hooks.
-    assertResumeMessageSize(messages)
+      // Reject oversized resumes before running side-effectful resume hooks.
+      assertResumeMessageSize(messages)
 
-    // Process session start hooks for resume
-    const hookMessages = await processSessionStartHooks('resume', { sessionId })
+      // Process session start hooks for resume
+      const hookMessages = await processSessionStartHooks('resume', { sessionId })
 
-    // Append hook messages to the conversation and guard again in case hook
-    // output itself pushes the session over the safe resume limit.
-    messages.push(...hookMessages)
-    assertResumeMessageSize(messages)
+      // Append hook messages to the conversation and guard again in case hook
+      // output itself pushes the session over the safe resume limit.
+      messages.push(...hookMessages)
+      assertResumeMessageSize(messages)
 
-    return {
-      messages,
-      turnInterruptionState: deserialized.turnInterruptionState,
-      fileHistorySnapshots: log?.fileHistorySnapshots,
-      attributionSnapshots: log?.attributionSnapshots,
-      contentReplacements: log?.contentReplacements,
-      contextCollapseCommits: log?.contextCollapseCommits,
-      contextCollapseSnapshot: log?.contextCollapseSnapshot,
-      sessionId,
-      // Include session metadata for restoring agent context on resume
-      agentName: log?.agentName,
-      agentColor: log?.agentColor,
-      agentSetting: log?.agentSetting,
-      customTitle: log?.customTitle,
-      tag: log?.tag,
-      mode: log?.mode,
-      worktreeSession: log?.worktreeSession,
-      prNumber: log?.prNumber,
-      prUrl: log?.prUrl,
-      prRepository: log?.prRepository,
-      goal,
-      // Include full path for cross-directory resume
-      fullPath: log?.fullPath,
-    }
+      return {
+        messages,
+        turnInterruptionState: deserialized.turnInterruptionState,
+        fileHistorySnapshots: fullLog?.fileHistorySnapshots,
+        attributionSnapshots: fullLog?.attributionSnapshots,
+        contentReplacements: fullLog?.contentReplacements,
+        contextCollapseCommits: fullLog?.contextCollapseCommits,
+        contextCollapseSnapshot: fullLog?.contextCollapseSnapshot,
+        sessionId,
+        // Include session metadata for restoring agent context on resume
+        agentName: fullLog?.agentName,
+        agentColor: fullLog?.agentColor,
+        agentSetting: fullLog?.agentSetting,
+        customTitle: fullLog?.customTitle,
+        tag: fullLog?.tag,
+        mode: fullLog?.mode,
+        codeMode: fullLog?.codeMode,
+        worktreeSession: fullLog?.worktreeSession,
+        prNumber: fullLog?.prNumber,
+        prUrl: fullLog?.prUrl,
+        prRepository: fullLog?.prRepository,
+        goal,
+        // Include full path for cross-directory resume
+        fullPath: fullLog?.fullPath,
+      }
+    })
   } catch (error) {
     logError(error as Error)
     throw error

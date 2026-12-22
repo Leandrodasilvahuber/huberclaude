@@ -4,22 +4,17 @@ import {
   getLastApiCompletionTimestamp,
   setLastApiCompletionTimestamp,
 } from '../bootstrap/state.js'
-import { STRUCTURED_OUTPUTS_BETA_HEADER } from '../constants/betas.js'
 import type { QuerySource } from '../constants/querySource.js'
-import {
-  getAttributionHeader,
-  getCLISyspromptPrefix,
-  isAttributionHeaderEnabled,
-} from '../constants/system.js'
+import { getCLISyspromptPrefix } from '../constants/system.js'
 import { logEvent } from '../services/analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../services/analytics/metadata.js'
 import { getAPIMetadata } from '../services/api/claude.js'
-import { resolveCurrentAnthropicAttributionPolicy } from '../services/api/authRouting.js'
 import { getAnthropicClient } from '../services/api/client.js'
-import { applyAnthropicAttributionPolicy } from './anthropicAttribution.js'
-import { getModelBetas, modelSupportsStructuredOutputs } from './betas.js'
-import { computeFingerprint } from './fingerprint.js'
-import { normalizeModelStringForAPI } from './model/model.js'
+import {
+  isDisabledThinkingRejected,
+  isSamplingParametersRejected,
+  normalizeModelStringForAPI,
+} from './model/model.js'
 
 type MessageParam = Anthropic.MessageParam
 type TextBlockParam = Anthropic.TextBlockParam
@@ -55,7 +50,7 @@ export type SideQueryOptions = {
   maxRetries?: number
   /** Abort signal */
   signal?: AbortSignal
-  /** Skip CLI system prompt prefix. Attribution is handled separately by the resolved request policy. Default true — side queries are internal classifiers with their own prompt. Set false only for queries that need the full "You are Claude Code…" prefix. */
+  /** Skip CLI system prompt prefix. Attribution is handled separately by the resolved request policy. Default true — side queries are internal classifiers with their own prompt. Set false only for queries that need the full "You are HuberClaude…" prefix. */
   skipSystemPromptPrefix?: boolean
   /** Temperature override */
   temperature?: number
@@ -67,20 +62,6 @@ export type SideQueryOptions = {
   querySource: QuerySource
 }
 
-/**
- * Extract text from first user message for fingerprint computation.
- */
-function extractFirstUserMessageText(messages: MessageParam[]): string {
-  const firstUserMessage = messages.find(m => m.role === 'user')
-  if (!firstUserMessage) return ''
-
-  const content = firstUserMessage.content
-  if (typeof content === 'string') return content
-
-  // Array of content blocks - find first text block
-  const textBlock = content.find(block => block.type === 'text')
-  return textBlock?.type === 'text' ? textBlock.text : ''
-}
 
 /**
  * Lightweight API wrapper for "side queries" outside the main conversation loop.
@@ -130,44 +111,14 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     model,
     source: 'side_query',
   })
-  const betas = [...getModelBetas(model)]
-  // Add structured-outputs beta if using output_format and provider supports it
-  if (
-    output_format &&
-    modelSupportsStructuredOutputs(model) &&
-    !betas.includes(STRUCTURED_OUTPUTS_BETA_HEADER)
-  ) {
-    betas.push(STRUCTURED_OUTPUTS_BETA_HEADER)
-  }
-
-  // Extract first user message text for fingerprint
-  const messageText = extractFirstUserMessageText(messages)
-
-  // Compute fingerprint for OAuth attribution
-  const fingerprint = computeFingerprint(messageText, MACRO.VERSION)
-  const attributionPolicy = resolveCurrentAnthropicAttributionPolicy({
-    attributionEnabled: isAttributionHeaderEnabled(),
-  })
-  const attributionHeader = getAttributionHeader(
-    fingerprint,
-    attributionPolicy,
-  )
-
-  // Build system as array to keep attribution header in its own block
-  // (prevents server-side parsing from including system content in cc_entrypoint)
-  const systemBlocks: TextBlockParam[] = applyAnthropicAttributionPolicy(
-    [
-      attributionHeader ? { type: 'text', text: attributionHeader } : null,
+  const systemBlocks: TextBlockParam[] = [
       // Skip CLI system prompt prefix for internal classifiers that provide their own prompt
       ...(skipSystemPromptPrefix
         ? []
         : [
             {
               type: 'text' as const,
-              text: getCLISyspromptPrefix({
-                isNonInteractive: false,
-                hasAppendSystemPrompt: false,
-              }),
+              text: getCLISyspromptPrefix(),
             },
           ]),
       ...(Array.isArray(system)
@@ -175,13 +126,21 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
         : system
           ? [{ type: 'text' as const, text: system }]
           : []),
-    ].filter((block): block is TextBlockParam => block !== null),
-    attributionPolicy,
-  )
+    ]
+
+  const normalizedModel = normalizeModelStringForAPI(model)
+  const rejectsDisabledThinking =
+    isDisabledThinkingRejected(model) ||
+    isDisabledThinkingRejected(normalizedModel)
+  const rejectsSamplingParameters =
+    isSamplingParametersRejected(model) ||
+    isSamplingParametersRejected(normalizedModel)
 
   let thinkingConfig: BetaThinkingConfigParam | undefined
   if (thinking === false) {
-    thinkingConfig = { type: 'disabled' }
+    if (!rejectsDisabledThinking) {
+      thinkingConfig = { type: 'disabled' }
+    }
   } else if (thinking !== undefined) {
     thinkingConfig = {
       type: 'enabled',
@@ -189,7 +148,6 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     }
   }
 
-  const normalizedModel = normalizeModelStringForAPI(model)
   const start = Date.now()
   // biome-ignore lint/plugin: this IS the wrapper that handles OAuth attribution
   const response = await client.beta.messages.create(
@@ -201,10 +159,10 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
       ...(tools && { tools }),
       ...(tool_choice && { tool_choice }),
       ...(output_format && { output_config: { format: output_format } }),
-      ...(temperature !== undefined && { temperature }),
+      ...(temperature !== undefined &&
+        !rejectsSamplingParameters && { temperature }),
       ...(stop_sequences && { stop_sequences }),
       ...(thinkingConfig && { thinking: thinkingConfig }),
-      ...(betas.length > 0 && { betas }),
       metadata: getAPIMetadata(),
     },
     { signal },

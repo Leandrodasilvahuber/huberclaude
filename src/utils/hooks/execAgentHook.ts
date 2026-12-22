@@ -17,6 +17,7 @@ import { errorMessage } from '../errors.js'
 import type { HookResult } from '../hooks.js'
 import { createUserMessage, handleMessageFromStream } from '../messages.js'
 import { getSmallFastModel } from '../model/model.js'
+import { isModelAllowed } from '../model/modelAllowlist.js'
 import { hasPermissionsToUseTool } from '../permissions/permissions.js'
 import { getAgentTranscriptPath, getTranscriptPath } from '../sessionStorage.js'
 import type { AgentHook } from '../settings/types.js'
@@ -52,7 +53,7 @@ export async function execAgentHook(
 
   // Get transcript path from context
   const transcriptPath = toolUseContext.agentId
-    ? getAgentTranscriptPath(toolUseContext.agentId)
+    ? toolUseContext.getAgentTranscriptPath?.(toolUseContext.agentId) ?? getAgentTranscriptPath(toolUseContext.agentId)
     : getTranscriptPath()
   const hookStartTime = Date.now()
   try {
@@ -105,7 +106,7 @@ export async function execAgentHook(
       ]
 
       const systemPrompt = asSystemPrompt([
-        `You are verifying a stop condition in Claude Code. Your task is to verify that the agent completed the given plan. The conversation transcript is available at: ${transcriptPath}\nYou can read this file to analyze the conversation history if needed.
+        `You are verifying a stop condition in HuberClaude. Your task is to verify that the agent completed the given plan. The conversation transcript is available at: ${transcriptPath}\nYou can read this file to analyze the conversation history if needed.
 
 Use the available tools to inspect the codebase and verify the condition.
 Use as few steps as possible - be efficient and direct.
@@ -116,6 +117,11 @@ When done, return your result using the ${SYNTHETIC_OUTPUT_TOOL_NAME} tool with:
       ])
 
       const model = hook.model ?? getSmallFastModel()
+      if (hook.model && !isModelAllowed(hook.model)) {
+        throw new Error(
+          `Model '${hook.model}' is not available. Your organization restricts model selection.`,
+        )
+      }
       const MAX_AGENT_TURNS = 50
 
       // Create unique agentId for this hook agent

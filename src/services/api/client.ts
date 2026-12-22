@@ -6,16 +6,15 @@ import {
   resolveModelReasoningControl,
   modelSupportsShimReasoningEffort,
   modelSupportsWireEffort,
-  standardEffortToOpenAI,
+  shimWireEffort,
   type OpenAIShimEffortLevel,
 } from 'src/utils/effort.js'
 import { getUserAgent } from 'src/utils/http.js'
 import { getAPIProvider } from 'src/utils/model/providers.js'
-import { getSessionId } from '../../bootstrap/state.js'
-import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { resolveOpenAIShimRuntimeContext } from '../../integrations/runtimeMetadata.js'
-import type { ProviderOverride } from './authRouting.js'
+
+export type ProviderOverride = { model: string; baseURL: string; apiKey: string }
 import { getApiTimeoutMs } from './openaiShim/transport.js'
 
 /**
@@ -53,7 +52,7 @@ export async function getAnthropicClient({
       baseUrl: effortBaseUrl,
       model: effortModel,
       preferBaseUrlRoute:
-        providerOverride !== undefined || isEnvTruthy(process.env.CLAUDE_CODE_USE_OPENAI),
+        providerOverride !== undefined || isEnvTruthy(process.env.OPENCLAUDE_USE_OPENAI),
     })
     : undefined
   const effortShimConfig = effortRuntimeContext?.openaiShimConfig
@@ -89,6 +88,9 @@ export async function getAnthropicClient({
     reasoningControl.levels.includes('low') &&
     reasoningControl.levels.includes('high') &&
     reasoningControl.levels.includes('max')
+  // The direct API distinguishes max from xhigh on models that list both.
+  const openAIAllowsMax = effortRuntimeContext?.routeId === 'openai' &&
+    reasoningControl?.levels.includes('max')
   const appliedEffort = effortModel && effortValue !== undefined
     ? resolveAppliedEffort(
       effortModel,
@@ -104,82 +106,19 @@ export async function getAnthropicClient({
       ? (reasoningControl?.source === 'metadata' &&
           reasoningControl.wireFormat === 'reasoning_effort' &&
           appliedEffortLevel === 'max' &&
-          k3ReasoningControl
+          (k3ReasoningControl || openAIAllowsMax)
             ? 'max'
-          : standardEffortToOpenAI(appliedEffortLevel))
+          : shimWireEffort(effortModel ?? '', appliedEffortLevel))
       : undefined
-  const containerId = process.env.CLAUDE_CODE_CONTAINER_ID
-  const remoteSessionId = process.env.CLAUDE_CODE_REMOTE_SESSION_ID
-  const clientApp = process.env.CLAUDE_AGENT_SDK_CLIENT_APP
-  const customHeaders = getCustomHeaders()
-  const defaultHeaders: { [key: string]: string } = {
-    'x-app': 'cli',
-    'User-Agent': getUserAgent(),
-    'X-Claude-Code-Session-Id': getSessionId(),
-    ...customHeaders,
-    ...(containerId ? { 'x-claude-remote-container-id': containerId } : {}),
-    ...(remoteSessionId
-      ? { 'x-claude-remote-session-id': remoteSessionId }
-      : {}),
-    // SDK consumers can identify their app/library for backend analytics
-    ...(clientApp ? { 'x-client-app': clientApp } : {}),
-  }
-
-  logForDebugging(
-    `[API:request] Creating client, ANTHROPIC_CUSTOM_HEADERS present: ${!!process.env.ANTHROPIC_CUSTOM_HEADERS}, has Authorization header: ${!!customHeaders['Authorization']}`,
-  )
-
-  // Per-agent overrides carry their own credentials; never forward auth
-  // headers from the parent session to them.
-  let headers = defaultHeaders
-  if (providerOverride) {
-    headers = {}
-    for (const [k, v] of Object.entries(defaultHeaders)) {
-      const lower = k.toLowerCase()
-      if (lower === 'authorization' || lower === 'x-api-key' || lower === 'api-key') continue
-      headers[k] = v
-    }
-  }
 
   const { createOpenAIShimClient } = await import('./openaiShim.js')
   return createOpenAIShimClient({
-    defaultHeaders: headers,
+    defaultHeaders: { 'User-Agent': getUserAgent() },
     maxRetries,
     timeout: getApiTimeoutMs(),
     ...(providerOverride ? { providerOverride } : {}),
     reasoningEffort: shimReasoningEffort,
   }) as unknown as Anthropic
-}
-
-function getCustomHeaders(): Record<string, string> {
-  const customHeaders: Record<string, string> = {}
-  const customHeadersEnv = process.env.ANTHROPIC_CUSTOM_HEADERS
-
-  if (!customHeadersEnv) return customHeaders
-
-  // Reject raw CR characters — these indicate a header value containing \r\n
-  // that would be split into an injected header entry after splitting.
-  if (customHeadersEnv.includes('\r')) return customHeaders
-
-  // Split by newlines to support multiple headers (intentional \n delimiters)
-  for (const headerString of customHeadersEnv.split('\n')) {
-    if (!headerString.trim()) continue
-    const colonIdx = headerString.indexOf(':')
-    if (colonIdx === -1) continue
-    const name = headerString.slice(0, colonIdx).trim()
-    const value = headerString.slice(colonIdx + 1).trim()
-    const lowerName = name.toLowerCase()
-    if (
-      name &&
-      lowerName !== 'authorization' &&
-      lowerName !== 'x-api-key' &&
-      lowerName !== 'api-key'
-    ) {
-      customHeaders[name] = value
-    }
-  }
-
-  return customHeaders
 }
 
 export const CLIENT_REQUEST_ID_HEADER = 'x-client-request-id'

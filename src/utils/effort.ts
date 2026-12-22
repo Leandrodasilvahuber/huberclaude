@@ -1,11 +1,9 @@
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
 import { isUltrathinkEnabled } from './thinking.js'
 import { getInitialSettings } from './settings/settings.js'
-import { isProSubscriber, isMaxSubscriber, isTeamSubscriber } from './auth.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { getAPIProvider } from './model/providers.js'
-import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
-import { getAntModelOverrideConfig, resolveAntModel } from './model/antModels.js'
+import { isClaude5ModelId } from './model/modelIdMatch.js'
 import {
   ensureIntegrationsLoaded,
   getCatalogEntriesForRoute,
@@ -355,22 +353,7 @@ function resolveCatalogReasoningMetadata(
     )
 
   const entries = context?.catalogEntries ?? getCatalogEntriesForRoute(routeId)
-  let entry = entries.find(matchesModel)
-  const fallbackBaseUrl =
-    context?.baseUrl ?? processEnv.OPENAI_BASE_URL ?? processEnv.OPENAI_API_BASE
-  if (!entry && routeId === 'custom' && fallbackBaseUrl?.includes('openai.com')) {
-    // Azure and regional/first-party OpenAI surfaces resolve to route 'custom'
-    // (their host is not a registered route; see resolveActiveRouteIdFromEnv),
-    // whose catalog is empty. Consult the openai vendor catalog by model name so
-    // reasoning models (gpt-5.6) carry their advertised metadata (default 'high',
-    // xhigh). Gate on baseUrlSupportsResponsesAutoRoute so this only fires on the
-    // same verified OpenAI/Azure surfaces the Responses auto-route uses, NOT
-    // arbitrary OpenAI-compatible gateways that also resolve to route 'custom' —
-    // those keep their pre-PR chat_completions behavior with no injected
-    // reasoning_effort default.
-    entry = getCatalogEntriesForRoute('openai').find(matchesModel)
-  }
-
+  const entry = entries.find(matchesModel)
   if (!entry) {
     return undefined
   }
@@ -378,10 +361,10 @@ function resolveCatalogReasoningMetadata(
   const descriptor = entry.modelDescriptorId
     ? context?.modelDescriptors?.[entry.modelDescriptorId] ?? getModel(entry.modelDescriptorId)
     : undefined
-
+  const reasoning = entry.reasoning ?? descriptor?.reasoning
   return {
     capabilities: entry.capabilities ?? descriptor?.capabilities,
-    reasoning: entry.reasoning ?? descriptor?.reasoning,
+    reasoning,
   }
 }
 
@@ -432,38 +415,6 @@ function resolveMetadataReasoningControl(
   }
 }
 
-function resolveConfigured3PReasoningControl(
-  model: string,
-  context?: ReasoningControlContext,
-): ReasoningControlResolution | undefined {
-  const apiProvider = getReasoningApiProvider(context)
-  if (get3PModelCapabilityOverride(model, 'effort', apiProvider) !== true) {
-    return undefined
-  }
-
-  const levels: EffortLevel[] = ['low', 'medium', 'high']
-  if (
-    get3PModelCapabilityOverride(model, 'xhigh_effort', apiProvider) === true
-  ) {
-    levels.push('xhigh')
-  }
-  if (
-    get3PModelCapabilityOverride(model, 'max_effort', apiProvider) === true
-  ) {
-    levels.push('max')
-  }
-
-  return {
-    supportsReasoning: true,
-    controllable: true,
-    mode: 'levels',
-    levels,
-    defaultLevel: getLegacyDefaultEffortForModel(model, context),
-    wireFormat: 'reasoning_effort',
-    source: 'capability',
-  }
-}
-
 type NativeLegacyEffortTransport = 'anthropic' | 'gemini'
 
 function resolveNativeLegacyEffortTransport(
@@ -485,16 +436,7 @@ function resolveNativeLegacyEffortTransport(
   if (endpointPath?.startsWith('/models/gemini-')) return 'gemini'
 
   const apiProvider = getReasoningApiProvider(context)
-  if (
-    apiProvider === 'firstParty' ||
-    apiProvider === 'bedrock' ||
-    apiProvider === 'vertex' ||
-    apiProvider === 'foundry' ||
-    apiProvider === 'github'
-  ) {
-    return 'anthropic'
-  }
-  return apiProvider === 'gemini' ? 'gemini' : undefined
+  return undefined
 }
 
 function modelMatchesNativeLegacyTransport(
@@ -514,14 +456,6 @@ function legacyModelSupportsEffort(
   context?: ReasoningControlContext,
 ): boolean {
   const m = model.toLowerCase()
-  const supported3P = get3PModelCapabilityOverride(
-    model,
-    'effort',
-    getReasoningApiProvider(context),
-  )
-  if (supported3P !== undefined) {
-    return supported3P
-  }
   if (
     modelUsesOpenAIEffort(model, context) &&
     modelSupportsCodexReasoningEffort(model, context)
@@ -538,7 +472,8 @@ function legacyModelSupportsEffort(
   // variations (e.g. `claude-opus-4-7`, `opencode-claude-opus-4-8`).
   if (
     nativeTransport === 'anthropic' &&
-    (m.includes('opus-4-5') || m.includes('opus-4-6') ||
+    (isClaude5ModelId(m) ||
+      m.includes('opus-4-5') || m.includes('opus-4-6') ||
       m.includes('opus-4-7') || m.includes('opus-4-8') ||
       m.includes('sonnet-4-6'))
   ) {
@@ -560,7 +495,7 @@ function legacyModelSupportsEffort(
   }
   if (
     isEnvTruthy(
-      (context?.processEnv ?? process.env).CLAUDE_CODE_ALWAYS_ENABLE_EFFORT,
+      (context?.processEnv ?? process.env).OPENCLAUDE_ALWAYS_ENABLE_EFFORT,
     )
   ) {
     return true
@@ -573,7 +508,7 @@ function legacyModelSupportsEffort(
   // Default to true for unknown model strings on 1P.
   // Do not default to true for 3P as they have different formats for their
   // model strings (ex. anthropics/claude-code#30795)
-  return getReasoningApiProvider(context) === 'firstParty'
+  return false
 }
 
 function resolveLegacyReasoningControl(
@@ -621,11 +556,6 @@ export function resolveModelReasoningControl(
 
   if (compatibility) {
     return compatibility
-  }
-
-  const configured3P = resolveConfigured3PReasoningControl(model, context)
-  if (configured3P) {
-    return configured3P
   }
 
   const nativeTransport = resolveNativeLegacyEffortTransport(model, context)
@@ -789,18 +719,12 @@ function legacyModelSupportsMaxEffort(
   model: string,
   context?: ReasoningControlContext,
 ): boolean {
-  const supported3P = get3PModelCapabilityOverride(
-    model,
-    'max_effort',
-    getReasoningApiProvider(context),
-  )
-  if (supported3P !== undefined) {
-    return supported3P
-  }
-  if (model.toLowerCase().includes('opus-4-6') || model.toLowerCase().includes('opus-4-7') || model.toLowerCase().includes('opus-4-8')) {
-    return true
-  }
-  if (process.env.USER_TYPE === 'ant' && resolveAntModel(model)) {
+  if (
+    isClaude5ModelId(model) ||
+    model.toLowerCase().includes('opus-4-6') ||
+    model.toLowerCase().includes('opus-4-7') ||
+    model.toLowerCase().includes('opus-4-8')
+  ) {
     return true
   }
   return false
@@ -816,18 +740,14 @@ function legacyModelSupportsXHighEffort(
   if (!legacyModelSupportsEffort(model, context)) {
     return false
   }
-  const supported3P = get3PModelCapabilityOverride(
-    model,
-    'xhigh_effort',
-    getReasoningApiProvider(context),
-  )
-  if (supported3P !== undefined) {
-    return supported3P
-  }
   if (modelUsesOpenAIEffort(model, context)) {
     return true
   }
-  if (model.toLowerCase().includes('opus-4-7') || model.toLowerCase().includes('opus-4-8')) {
+  if (
+    isClaude5ModelId(model) ||
+    model.toLowerCase().includes('opus-4-7') ||
+    model.toLowerCase().includes('opus-4-8')
+  ) {
     return true
   }
   return false
@@ -845,13 +765,7 @@ export function modelUsesOpenAIEffort(
   model: string,
   context?: ReasoningControlContext,
 ): boolean {
-  const provider = getReasoningApiProvider(context)
-  if (provider !== 'openai' && provider !== 'codex') {
-    return false
-  }
-  // Native Claude/Gemini models on OpenCode use Anthropic/Google format
-  // even though the OpenCode shim is provider=openai. They should not be
-  // classified as OpenAI-style for effort routing.
+  // Claude e Gemini usam níveis próprios de esforço, não os da OpenAI.
   const m = model.toLowerCase()
   if (m.includes('claude-') || m.includes('gemini-')) {
     return false
@@ -885,12 +799,6 @@ function getLegacyAvailableEffortLevels(
   if (legacyModelSupportsMaxEffort(model, context)) {
     levels.push('max')
   }
-  if (
-    getReasoningApiProvider(context) === 'firstParty' &&
-    legacyModelSupportsXHighEffort(model, context)
-  ) {
-    levels.push('ultracode')
-  }
   return levels
 }
 
@@ -898,13 +806,6 @@ function appendUltracodeLevel(
   levels: EffortLevel[],
   context?: ReasoningControlContext,
 ): EffortLevel[] {
-  if (
-    getReasoningApiProvider(context) === 'firstParty' &&
-    levels.includes('xhigh') &&
-    !levels.includes('ultracode')
-  ) {
-    return [...levels, 'ultracode']
-  }
   return levels
 }
 
@@ -945,6 +846,19 @@ export function openAIEffortToStandard(level: OpenAIEffortLevel): EffortLevel {
 export function standardEffortToOpenAI(level: EffortLevel): OpenAIEffortLevel {
   if (level === 'max' || level === 'ultracode') return 'xhigh'
   return level as OpenAIEffortLevel
+}
+
+/**
+ * Effort value the OpenAI-compatible client hands to an Anthropic Messages shim.
+ * Older models still use `xhigh` as the wire form of `max`. Claude 5 accepts
+ * both, so a selected `max` must not be rewritten before the request planner.
+ */
+export function shimWireEffort(
+  model: string,
+  level: EffortLevel,
+): OpenAIShimEffortLevel {
+  if (level === 'max' && isClaude5ModelId(model)) return 'max'
+  return standardEffortToOpenAI(level)
 }
 
 function capitalize(s: string): string {
@@ -1054,7 +968,7 @@ export function clampUltracodeEffort(
     // Mirror resolveAppliedEffort's ultracode mapping (xhigh when supported,
     // else high) so the startup/display clamp and the env/app-state resolution
     // send the SAME effort to the API. Hardcoding 'max' here meant
-    // `--effort ultracode` (clamped to app state) and `CLAUDE_CODE_EFFORT_LEVEL=ultracode`
+    // `--effort ultracode` (clamped to app state) and `OPENCLAUDE_EFFORT_LEVEL=ultracode`
     // (resolved live) diverged on max-capable-but-not-xhigh models like opus-4-6.
     return modelSupportsXHighEffort(model, context) ? 'xhigh' : 'high'
   }
@@ -1062,7 +976,7 @@ export function clampUltracodeEffort(
 }
 
 export function getEffortEnvOverride(): EffortValue | null | undefined {
-  const envOverride = process.env.CLAUDE_CODE_EFFORT_LEVEL
+  const envOverride = process.env.OPENCLAUDE_EFFORT_LEVEL
   return envOverride?.toLowerCase() === 'unset' ||
     envOverride?.toLowerCase() === 'auto'
     ? null
@@ -1072,7 +986,7 @@ export function getEffortEnvOverride(): EffortValue | null | undefined {
 /**
  * Resolve the effort value that will actually be sent to the API for a given
  * model, following the full precedence chain:
- *   env CLAUDE_CODE_EFFORT_LEVEL → appState.effortValue → model default
+ *   env OPENCLAUDE_EFFORT_LEVEL → appState.effortValue → model default
  *
  * Returns undefined when no effort parameter should be sent (env set to
  * 'unset', or no default exists for the model).
@@ -1164,9 +1078,9 @@ export function getDisplayedEffortLevel(
   // `ultracode` is a meta-mode (the standing multi-agent permission), not just
   // an API effort alias, so surface it as the current level rather than the
   // `xhigh`/`high` it maps to at the API boundary — but only when it is the
-  // EFFECTIVE effort. CLAUDE_CODE_EFFORT_LEVEL takes precedence over app state
+  // EFFECTIVE effort. OPENCLAUDE_EFFORT_LEVEL takes precedence over app state
   // (see resolveAppliedEffort), so `--effort ultracode` with
-  // CLAUDE_CODE_EFFORT_LEVEL=high must show high, matching the API and the
+  // OPENCLAUDE_EFFORT_LEVEL=high must show high, matching the API and the
   // permission gate rather than the stale session value.
   const envOverride = getEffortEnvOverride()
   const effectiveEffort =
@@ -1192,7 +1106,7 @@ export function getEffortSuffix(
   if (effortValue === undefined) return ''
   // Surface the ultracode meta-mode here too (Logo/Spinner), consistent with
   // getDisplayedEffortLevel — but only when it is the EFFECTIVE effort, so a
-  // CLAUDE_CODE_EFFORT_LEVEL override wins over the session value rather than
+  // OPENCLAUDE_EFFORT_LEVEL override wins over the session value rather than
   // showing ultracode for a turn the API runs at a different effort.
   const envOverride = getEffortEnvOverride()
   const effectiveEffort =
@@ -1215,12 +1129,6 @@ export function convertEffortValueToLevel(value: EffortValue): EffortLevel {
     // TypeScript types can't help us. Coerce unknown strings to 'high'
     // rather than passing them through unchecked.
     return isEffortLevel(value) ? value : 'high'
-  }
-  if (process.env.USER_TYPE === 'ant' && typeof value === 'number') {
-    if (value <= 50) return 'low'
-    if (value <= 85) return 'medium'
-    if (value <= 100) return 'high'
-    return 'max'
   }
   return 'high'
 }
@@ -1265,10 +1173,6 @@ export function getEffortLevelDescription(level: EffortLevel | OpenAIEffortLevel
  * @returns Human-readable description
  */
 export function getEffortValueDescription(value: EffortValue): string {
-  if (process.env.USER_TYPE === 'ant' && typeof value === 'number') {
-    return `[internal-only] Numeric effort value of ${value}`
-  }
-
   if (typeof value === 'string') {
     return getEffortLevelDescription(value)
   }
@@ -1304,27 +1208,6 @@ function getLegacyDefaultEffortForModel(
   model: string,
   context?: ReasoningControlContext,
 ): EffortValue | undefined {
-  if (process.env.USER_TYPE === 'ant') {
-    const config = getAntModelOverrideConfig()
-    const isDefaultModel =
-      config?.defaultModel !== undefined &&
-      model.toLowerCase() === config.defaultModel.toLowerCase()
-    if (isDefaultModel && config?.defaultModelEffortLevel) {
-      return config.defaultModelEffortLevel
-    }
-    const antModel = resolveAntModel(model)
-    if (antModel) {
-      if (antModel.defaultEffortLevel) {
-        return antModel.defaultEffortLevel
-      }
-      if (antModel.defaultEffortValue !== undefined) {
-        return antModel.defaultEffortValue
-      }
-    }
-    // Always default ants to undefined/high
-    return undefined
-  }
-
   // IMPORTANT: Do not change the default effort level without notifying
   // the model launch DRI and research. Default effort is a sensitive setting
   // that can greatly affect model quality and bashing.
@@ -1338,15 +1221,6 @@ function getLegacyDefaultEffortForModel(
     lowerModel.includes('opus-4-7') ||
     lowerModel.includes('opus-4-6')
   ) {
-    if (isProSubscriber()) {
-      return 'medium'
-    }
-    if (
-      getOpusDefaultEffortConfig().enabled &&
-      (isMaxSubscriber() || isTeamSubscriber())
-    ) {
-      return 'medium'
-    }
   }
 
   // When ultrathink feature is on, default effort to medium (ultrathink bumps to high)

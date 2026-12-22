@@ -12,6 +12,7 @@ import {
   getSettings_DEPRECATED,
   hasSkipDangerousModePermissionPrompt,
 } from '../../utils/settings/settings.js'
+import type { SettingsJson } from '../../utils/settings/types.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import { getEnterpriseMcpFilePath, getMcpConfigByName } from './config.js'
 import { mcpInfoFromString } from './mcpStringUtils.js'
@@ -272,8 +273,6 @@ export function describeMcpConfigFilePath(scope: ConfigScope): string {
       return 'Dynamically configured'
     case 'enterprise':
       return getEnterpriseMcpFilePath()
-    case 'claudeai':
-      return 'claude.ai'
     default:
       return scope
   }
@@ -291,8 +290,6 @@ export function getScopeLabel(scope: ConfigScope): string {
       return 'Dynamic config (from command line)'
     case 'enterprise':
       return 'Enterprise config (managed by your organization)'
-    case 'claudeai':
-      return 'claude.ai config'
     default:
       return scope
   }
@@ -350,8 +347,9 @@ export function parseHeaders(headerArray: string[]): Record<string, string> {
 
 export function getProjectMcpServerStatus(
   serverName: string,
+  settings: SettingsJson = getSettings_DEPRECATED(),
+  requireExplicitApproval = false,
 ): 'approved' | 'rejected' | 'pending' {
-  const settings = getSettings_DEPRECATED()
   const normalizedName = normalizeNameForMCP(serverName)
 
   // TODO: This fails an e2e test if the ?. is not present. This is likely a bug in the e2e test.
@@ -372,6 +370,10 @@ export function getProjectMcpServerStatus(
   ) {
     return 'approved'
   }
+
+  // A gRPC peer chooses the workspace per request. Starting the daemon
+  // without a terminal is not the operator opting into that workspace.
+  if (requireExplicitApproval) return 'pending'
 
   // In bypass permissions mode (--dangerously-skip-permissions), there's no way
   // to show an approval popup. Auto-approve if projectSettings is enabled since
@@ -425,12 +427,6 @@ export function getMcpServerScopeFromToolName(
 
   // Look up server config
   const serverConfig = getMcpConfigByName(mcpInfo.serverName)
-
-  // Fallback: claude.ai servers have normalized names starting with "claude_ai_"
-  // but aren't in getMcpConfigByName (they're fetched async separately)
-  if (!serverConfig && mcpInfo.serverName.startsWith('claude_ai_')) {
-    return 'claudeai'
-  }
 
   return serverConfig?.scope ?? null
 }

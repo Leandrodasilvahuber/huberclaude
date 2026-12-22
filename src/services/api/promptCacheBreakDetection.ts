@@ -8,20 +8,14 @@ import type { Message } from 'src/types/message.js'
 import { type DebugLogLevel, logForDebugging } from 'src/utils/debug.js'
 import { djb2Hash } from 'src/utils/hash.js'
 import { logError } from 'src/utils/log.js'
-import type { APIProvider } from 'src/utils/model/providers.js'
 import { getClaudeTempDir } from 'src/utils/permissions/filesystem.js'
 import type { QuerySource } from '../../constants/querySource.js'
-import {
-  getTransportKindForRoute,
-  resolveActiveRouteIdFromEnv,
-} from '../../integrations/routeMetadata.js'
+import { resolveActiveRouteIdFromEnv } from '../../integrations/routeMetadata.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
 import {
-  getCacheMetricsReliability,
-  resolveCacheProvider,
   type CacheMetricsReliability,
 } from './cacheMetrics.js'
 
@@ -65,7 +59,7 @@ type PreviousState = {
   /** Resolved effort (env → options → model default). Goes into output_config
    *  or anthropic_internal.effort_override. */
   effortValue: string
-  /** Hash of getExtraBodyParams() — catches CLAUDE_CODE_EXTRA_BODY and
+  /** Hash of getExtraBodyParams() — catches OPENCLAUDE_EXTRA_BODY and
    *  anthropic_internal changes. */
   extraBodyHash: number
   callCount: number
@@ -209,35 +203,8 @@ function stringifyCacheBreakData(data: unknown): string {
   return JSON.stringify(data) ?? ''
 }
 
-function isCacheBreakEnvTruthy(value: string | undefined): boolean {
-  const normalized = value?.trim().toLowerCase()
-  return (
-    normalized === '1' ||
-    normalized === 'true' ||
-    normalized === 'yes' ||
-    normalized === 'on'
-  )
-}
 
-function getNonEmptyEnvValue(value: string | undefined): string | undefined {
-  const trimmed = value?.trim()
-  return trimmed && trimmed !== 'undefined' ? trimmed : undefined
-}
 
-const SAFE_PROMPT_CACHE_PROVIDER_ROUTES = new Set<string>([
-  'anthropic',
-  'openai',
-  'custom',
-  'gemini',
-  'mistral',
-  'github',
-  'bedrock',
-  'vertex',
-  'nvidia-nim',
-  'minimax',
-  'xiaomi-mimo',
-  'xai',
-])
 
 /** MCP tool names are user-controlled (server config) and may leak filepaths.
  *  Collapse them to 'mcp'; built-in names are a fixed vocabulary. */
@@ -375,118 +342,15 @@ function getPromptCacheBreakProviderMetadata(model: string): {
   providerRoute: string
 } {
   const activeRouteId = resolveActiveRouteIdFromEnv(process.env)
-  const apiProvider = resolvePromptCacheBreakAPIProvider(
-    process.env,
-    activeRouteId,
-    model,
-  )
-  const cacheProvider = resolveCacheProvider(apiProvider, {
-    githubNativeAnthropic: isGithubNativeAnthropicModeForCacheBreak(
-      process.env,
-      model,
-    ),
-    openAiBaseUrl:
-      getNonEmptyEnvValue(process.env.OPENAI_BASE_URL) ??
-      getNonEmptyEnvValue(process.env.OPENAI_API_BASE),
-  })
   return {
-    cacheProvider,
-    cacheMetricsReliability: getCacheMetricsReliability(cacheProvider),
-    providerRoute: getPromptCacheBreakProviderRoute(
-      activeRouteId,
-      apiProvider,
-    ),
+    cacheProvider: 'openrouter',
+    // O OpenRouter informa o cache lido, mas nem sempre o criado.
+    cacheMetricsReliability: 'advisory',
+    providerRoute: activeRouteId,
   }
 }
 
-function getPromptCacheBreakProviderRoute(
-  activeRouteId: string | null,
-  apiProvider: APIProvider,
-): string {
-  if (apiProvider === 'codex') {
-    return 'codex'
-  }
-  if (activeRouteId === 'anthropic' && apiProvider !== 'firstParty') {
-    return apiProvider
-  }
-  if (!activeRouteId) {
-    return apiProvider
-  }
-  if (SAFE_PROMPT_CACHE_PROVIDER_ROUTES.has(activeRouteId)) {
-    return activeRouteId
-  }
-  return getTransportKindForRoute(activeRouteId) ?? apiProvider
-}
 
-function resolvePromptCacheBreakAPIProvider(
-  env: NodeJS.ProcessEnv,
-  activeRouteId: string | null,
-  model: string,
-): APIProvider {
-  if (isCacheBreakEnvTruthy(env.CLAUDE_CODE_USE_FOUNDRY)) {
-    return 'foundry'
-  }
-
-  switch (activeRouteId) {
-    case 'gemini':
-    case 'mistral':
-    case 'github':
-    case 'bedrock':
-    case 'vertex':
-    case 'nvidia-nim':
-    case 'minimax':
-    case 'xiaomi-mimo':
-    case 'xai':
-      return activeRouteId
-    case 'openai':
-    case 'custom':
-      if (isCacheBreakEnvTruthy(env.NVIDIA_NIM)) {
-        return 'nvidia-nim'
-      }
-      return isCodexCacheBreakRoute(env, model) ? 'codex' : 'openai'
-    case 'anthropic':
-    case null:
-      if (isCacheBreakEnvTruthy(env.NVIDIA_NIM)) {
-        return 'nvidia-nim'
-      }
-      return 'firstParty'
-    default:
-      if (
-        ['local', 'openai-compatible'].includes(
-          getTransportKindForRoute(activeRouteId) ?? '',
-        )
-      ) {
-        return 'openai'
-      }
-      return 'firstParty'
-  }
-}
-
-function isGithubNativeAnthropicModeForCacheBreak(
-  env: NodeJS.ProcessEnv,
-  model: string,
-): boolean {
-  if (!isCacheBreakEnvTruthy(env.CLAUDE_CODE_USE_GITHUB)) return false
-  const resolvedModel = model.trim() || env.OPENAI_MODEL?.trim() || ''
-  return resolvedModel.toLowerCase().includes('claude-')
-}
-
-function isCodexCacheBreakRoute(
-  env: NodeJS.ProcessEnv,
-  model: string,
-): boolean {
-  const baseUrl =
-    getNonEmptyEnvValue(env.OPENAI_BASE_URL) ??
-    getNonEmptyEnvValue(env.OPENAI_API_BASE)
-  if (baseUrl?.toLowerCase().includes('/backend-api/codex')) {
-    return true
-  }
-  if (baseUrl?.trim()) {
-    return false
-  }
-  const modelName = (env.OPENAI_MODEL?.trim() || model.trim()).toLowerCase()
-  return modelName.includes('codex')
-}
 
 /** Extended tracking snapshot — everything that could affect the server-side
  *  cache key that we can observe from the client. All fields are optional so

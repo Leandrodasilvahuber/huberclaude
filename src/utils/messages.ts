@@ -1,6 +1,5 @@
 import { feature } from 'bun:bundle'
-import { getAPIProvider } from './model/providers.js'
-import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import { sanitizeToolUseIdForWire } from './toolUseIds.js'
 import type {
   ContentBlock,
   ContentBlockParam,
@@ -13,7 +12,7 @@ import type {
   ToolUseBlock,
   ToolUseBlockParam,
 } from '@anthropic-ai/sdk/resources/index.mjs'
-import { randomUUID, type UUID } from 'crypto'
+import { randomUUID } from 'crypto'
 import isObject from 'lodash-es/isObject.js'
 import last from 'lodash-es/last.js'
 import {
@@ -40,8 +39,7 @@ import {
   getRequestTooLargeErrorMessage,
   getVisionNotSupportedErrorMessages,
 } from '../services/api/errors.js'
-import type { AnyObject, Progress } from '../Tool.js'
-import { isConnectorTextBlock } from '../types/connectorText.js'
+import type { AnyObject } from '../Tool.js'
 import type {
   AssistantMessage,
   AttachmentMessage,
@@ -50,25 +48,9 @@ import type {
   NormalizedAssistantMessage,
   NormalizedMessage,
   NormalizedUserMessage,
-  PartialCompactDirection,
   ProgressMessage,
-  StopHookInfo,
-  SystemAgentsKilledMessage,
-  SystemAPIErrorMessage,
-  SystemApiMetricsMessage,
-  SystemAwaySummaryMessage,
-  SystemBridgeStatusMessage,
-  SystemCompactBoundaryMessage,
   SystemInformationalMessage,
   SystemLocalCommandMessage,
-  SystemMemorySavedMessage,
-  SystemMessage,
-  SystemMessageLevel,
-  SystemMicrocompactBoundaryMessage,
-  SystemPermissionRetryMessage,
-  SystemScheduledTaskFireMessage,
-  SystemStopHookSummaryMessage,
-  SystemTurnDurationMessage,
   ToolUseSummaryMessage,
   UserMessage,
 } from '../types/message.js'
@@ -83,7 +65,7 @@ import {
   memoryHeader,
 } from './attachments.js'
 import { quote } from './bash/shellQuote.js'
-import { formatNumber, formatTokens } from './format.js'
+import { formatNumber } from './format.js'
 import { jsonStringify } from './slowOperations.js'
 
 // Hook attachments that have a hookName field (excludes HookPermissionDecisionAttachment)
@@ -92,7 +74,6 @@ type HookAttachmentWithName = Exclude<
   HookPermissionDecisionAttachment
 >
 
-import type { APIError } from '@anthropic-ai/sdk'
 import type {
   BetaContentBlock,
   BetaMessage,
@@ -100,10 +81,7 @@ import type {
   BetaThinkingBlock,
   BetaToolUseBlock,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
-import type {
-  HookEvent,
-  SDKAssistantMessageError,
-} from 'src/entrypoints/agentSdkTypes.js'
+import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
 import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
 import { BashTool } from 'src/tools/BashTool/BashTool.js'
 import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
@@ -111,15 +89,7 @@ import {
   FILE_READ_TOOL_NAME,
   MAX_LINES_TO_READ,
 } from 'src/tools/FileReadTool/prompt.js'
-import type { DeepImmutable } from 'src/types/utils.js'
 import { getStrictToolResultPairing } from '../bootstrap/state.js'
-import {
-  COMMAND_ARGS_TAG,
-  COMMAND_MESSAGE_TAG,
-  COMMAND_NAME_TAG,
-  LOCAL_COMMAND_CAVEAT_TAG,
-  LOCAL_COMMAND_STDOUT_TAG,
-} from '../constants/xml.js'
 import { DiagnosticTrackingService } from '../services/diagnosticTracking.js'
 import {
   findToolByName,
@@ -135,29 +105,18 @@ import { SEND_MESSAGE_TOOL_NAME } from '../tools/SendMessageTool/constants.js'
 import { TASK_CREATE_TOOL_NAME } from '../tools/TaskCreateTool/constants.js'
 import { TASK_OUTPUT_TOOL_NAME } from '../tools/TaskOutputTool/constants.js'
 import { TASK_UPDATE_TOOL_NAME } from '../tools/TaskUpdateTool/constants.js'
-import type { PermissionMode } from '../types/permissions.js'
 import { normalizeToolInput, normalizeToolInputForAPI } from './api.js'
 import { logAntError, logForDebugging } from './debug.js'
-import { hasEmbeddedSearchTools } from './embeddedTools.js'
 import { formatFileSize } from './format.js'
 import { validateImagesForAPI } from './imageValidation.js'
 import { safeParseJSON } from './json.js'
 import { logError, logMCPDebug } from './log.js'
 import { normalizeLegacyToolName } from './permissions/permissionRuleParser.js'
-import { isDangerousPermissionMode } from './permissions/PermissionMode.js'
-import {
-  getPlanModeV2AgentCount,
-  getPlanModeV2ExploreAgentCount,
-  isPlanModeInterviewPhaseEnabled,
-} from './planModeV2.js'
 import { isTodoV2Enabled } from './tasks.js'
 import {
-  CANCEL_MESSAGE,
   createUserMessage,
-  INTERRUPT_MESSAGE,
   INTERRUPT_MESSAGE_FOR_TOOL_USE,
   isSyntheticApiErrorMessage,
-  REJECT_MESSAGE,
 } from './messages/factories.js'
 import {
   formatToolResultPairingIssue,
@@ -224,6 +183,16 @@ export const SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX =
   'Permission for this tool use was denied. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). The user said:\n'
 export const PLAN_REJECTION_PREFIX =
   'The agent proposed a plan that was rejected by the user. The user chose to stay in plan mode rather than proceed with implementation.\n\nRejected plan:\n'
+// Shown when a UserPromptSubmit hook stops a submission, optionally followed
+// by ": <reason>".
+export const HOOK_STOPPED_MESSAGE = 'Operation stopped by hook'
+export const UNKNOWN_SKILL_PREFIX = 'Unknown skill: '
+// Written when a slash command has no parseable name.
+export const SLASH_FORM_NOTICE = 'Commands are in the form `/command [args]`'
+// Written when a user types a skill that only the model may invoke.
+export const MODEL_ONLY_SKILL_PREFIX =
+  'This skill can only be invoked by Claude, not directly by users. Ask Claude to use the "'
+export const MODEL_ONLY_SKILL_SUFFIX = '" skill for you.'
 
 /**
  * Shared guidance for permission denials, instructing the model on appropriate workarounds.
@@ -240,7 +209,7 @@ export function AUTO_REJECT_MESSAGE(toolName: string): string {
   return `Permission to use ${toolName} has been denied. ${DENIAL_WORKAROUND_GUIDANCE}`
 }
 export function DONT_ASK_REJECT_MESSAGE(toolName: string): string {
-  return `Permission to use ${toolName} has been denied because Claude Code is running in don't ask mode. ${DENIAL_WORKAROUND_GUIDANCE}`
+  return `Permission to use ${toolName} has been denied because HuberClaude is running in don't ask mode. ${DENIAL_WORKAROUND_GUIDANCE}`
 }
 // Synthetic tool_result content inserted by ensureToolResultPairing when a
 // tool_use block has no matching tool_result. Exported so HFI submission can
@@ -408,6 +377,16 @@ export function reorderMessagesInUI(
   const isToolUse = (m: any): boolean => isToolUseRequestMessage(m) // eslint-disable-line @typescript-eslint/no-explicit-any
   const isHook = (m: any): boolean => isHookAttachmentMessage(m) // eslint-disable-line @typescript-eslint/no-explicit-any
 
+  const replToolUseIds = new Set<string>()
+  for (const message of messages) {
+    if (isToolUse(message)) {
+      const block = message.message.content[0]
+      if (block?.name === 'REPL' && typeof block.id === 'string') {
+        replToolUseIds.add(block.id)
+      }
+    }
+  }
+
   // Maps tool use ID to its related messages
   const toolUseGroups = new Map<
     string,
@@ -463,7 +442,7 @@ export function reorderMessagesInUI(
       message.message.content[0]?.type === 'tool_result'
     ) {
       const toolUseID = message.message.content[0].tool_use_id
-      if (!toolUseGroups.has(toolUseID)) {
+      if (!replToolUseIds.has(toolUseID) && !toolUseGroups.has(toolUseID)) {
         toolUseGroups.set(toolUseID, {
           toolUse: null,
           preHooks: [],
@@ -471,7 +450,9 @@ export function reorderMessagesInUI(
           postHooks: [],
         })
       }
-      toolUseGroups.get(toolUseID)!.toolResult = message
+      if (!replToolUseIds.has(toolUseID)) {
+        toolUseGroups.get(toolUseID)!.toolResult = message
+      }
       continue
     }
 
@@ -503,6 +484,10 @@ export function reorderMessagesInUI(
     // Check if this is a tool use
     if (isToolUse(message)) {
       const toolUseID = message.message.content[0]?.id
+      if (toolUseID && replToolUseIds.has(toolUseID)) {
+        result.push(message)
+        continue
+      }
       if (toolUseID && !processedToolUses.has(toolUseID)) {
         processedToolUses.add(toolUseID)
         const group = toolUseGroups.get(toolUseID)
@@ -525,6 +510,11 @@ export function reorderMessagesInUI(
       (message.attachment.hookEvent === 'PreToolUse' ||
         message.attachment.hookEvent === 'PostToolUse')
     ) {
+      const toolUseID = message.attachment.toolUseID
+      if (toolUseID && replToolUseIds.has(toolUseID)) {
+        result.push(message)
+        continue
+      }
       // Skip - already handled in tool use groups
       continue
     }
@@ -533,6 +523,9 @@ export function reorderMessagesInUI(
       message.type === 'user' &&
       message.message.content[0]?.type === 'tool_result'
     ) {
+      if (replToolUseIds.has(message.message.content[0].tool_use_id)) {
+        result.push(message)
+      }
       // Skip - already handled in tool use groups
       continue
     }
@@ -1379,6 +1372,35 @@ function relocateToolReferenceSiblings(
   return result
 }
 
+/**
+ * Rewrite tool_result.tool_use_id values that carry a smuggled Gemini Vertex
+ * thought signature so non-Vertex wires receive valid ids. Must mirror the
+ * tool_use id sanitation in the assistant branch so call/result pairing holds.
+ */
+function sanitizeUserMessageToolUseIds(message: UserMessage): UserMessage {
+  const content = message.message.content
+  if (!Array.isArray(content)) return message
+  let changed = false
+  const next = content.map(block => {
+    if (
+      block.type === 'tool_result' &&
+      typeof block.tool_use_id === 'string'
+    ) {
+      const sanitized = sanitizeToolUseIdForWire(block.tool_use_id)
+      if (sanitized !== block.tool_use_id) {
+        changed = true
+        return { ...block, tool_use_id: sanitized }
+      }
+    }
+    return block
+  })
+  if (!changed) return message
+  return {
+    ...message,
+    message: { ...message.message, content: next },
+  }
+}
+
 export function normalizeMessagesForAPI(
   messages: Message[],
   tools: Tools = [],
@@ -1448,6 +1470,7 @@ export function normalizeMessagesForAPI(
   // Build set of available tool names for filtering unavailable tool references
   const availableToolNames = new Set(tools.map(t => t.name))
 
+
   // Whether to inject internal snip ids this pass. Gate must match
   // SnipTool.isEnabled() and skip test mode — markers change message content
   // hashes, breaking VCR fixture lookup. Computed once here so the pre-merge
@@ -1464,7 +1487,7 @@ export function normalizeMessagesForAPI(
   // Then strip virtual messages — they're display-only (e.g. REPL inner tool
   // calls) and must never reach the API.
   const reorderedMessages = reorderAttachmentsForAPI(messages).filter(
-    m => !((m.type === 'user' || m.type === 'assistant') && m.isVirtual),
+    m => m.isVirtual !== true,
   )
 
   // Build a map from error text → which block types to strip from the preceding user message.
@@ -1622,7 +1645,7 @@ export function normalizeMessagesForAPI(
           // tool_result content, as these are only valid with the tool search beta.
           // When tool search IS enabled, strip only tool_reference blocks for
           // tools that no longer exist (e.g., MCP server was disconnected).
-          let normalizedMessage = message
+          let normalizedMessage: UserMessage
           if (!isToolSearchEnabledOptimistic()) {
             normalizedMessage = stripToolReferenceBlocksFromUserMessage(message)
           } else {
@@ -1631,6 +1654,9 @@ export function normalizeMessagesForAPI(
               availableToolNames,
             )
           }
+
+          normalizedMessage =
+              sanitizeUserMessageToolUseIds(normalizedMessage)
 
           // Strip document/image blocks from the specific user message that
           // preceded a PDF/image/request-too-large error, to prevent re-sending
@@ -1742,12 +1768,15 @@ export function normalizeMessagesForAPI(
                     : block.input
                   const canonicalName = tool?.name ?? block.name
 
+                  const wireId = sanitizeToolUseIdForWire(block.id)
+
                   // When tool search is enabled, preserve all fields including 'caller'
                   if (toolSearchEnabled) {
                     const blockWithExtra = block as unknown as { extra_content?: unknown } & Record<string, unknown>
                     const { extra_content, ...restBlock } = blockWithExtra
                     return {
                       ...restBlock,
+                      id: wireId,
                       name: canonicalName,
                       input: normalizedInput,
                       ...(extra_content ? { extra_content } : {}),
@@ -1760,7 +1789,7 @@ export function normalizeMessagesForAPI(
                   const blockExtra = (block as unknown as { extra_content?: unknown }).extra_content
                   return {
                     type: 'tool_use' as const,
-                    id: block.id,
+                    id: wireId,
                     name: canonicalName,
                     input: normalizedInput,
                     ...(blockExtra ? { extra_content: blockExtra } : {}),
@@ -2246,12 +2275,6 @@ export function normalizeContentFromAPI(
               toolName: sanitizeToolNameForAnalytics(contentBlock.name),
               inputLen: contentBlock.input.length,
             })
-            if (process.env.USER_TYPE === 'ant') {
-              logForDebugging(
-                `tool input JSON parse fail: ${contentBlock.input.slice(0, 200)}`,
-                { level: 'warn' },
-              )
-            }
           }
           normalizedInput = parsed ?? {}
         } else {
@@ -2450,26 +2473,6 @@ Read the team config to discover your teammates' names. Check the task list peri
           isMeta: true,
         }),
       ]
-    }
-  }
-
-
-  // skill_discovery handled here (not in the switch) so the 'skill_discovery'
-  // string literal lives inside a feature()-guarded block. A case label can't
-  // be gated, but this pattern can — same approach as teammate_mailbox above.
-  if (feature('EXPERIMENTAL_SKILL_SEARCH')) {
-    if (attachment.type === 'skill_discovery') {
-      if (attachment.skills.length === 0) return []
-      const lines = attachment.skills.map(s => `- ${s.name}: ${s.description}`)
-      return wrapMessagesInSystemReminder([
-        createUserMessage({
-          content:
-            `Skills relevant to your task:\n\n${lines.join('\n')}\n\n` +
-            `These skills encode project-specific conventions. ` +
-            `Invoke via Skill("<name>") for complete instructions.`,
-          isMeta: true,
-        }),
-      ])
     }
   }
 
@@ -2824,15 +2827,6 @@ You have exited plan mode. You can now make edits, run tools, and take actions.$
     }
     case 'auto_mode': {
       return getAutoModeInstructions(attachment)
-    }
-    case 'auto_mode_exit': {
-      const content = `## Exited Auto Mode
-
-You have exited auto mode. The user may now want to interact more directly. You should ask clarifying questions when the approach is ambiguous rather than making assumptions.`
-
-      return wrapMessagesInSystemReminder([
-        createUserMessage({ content, isMeta: true }),
-      ])
     }
     case 'critical_system_reminder': {
       return wrapMessagesInSystemReminder([
@@ -3204,10 +3198,10 @@ You have exited auto mode. The user may now want to interact more directly. You 
       ])
     }
     case 'verify_plan_reminder': {
-      // Dead code elimination: CLAUDE_CODE_VERIFY_PLAN='false' in external builds, so === 'true' check allows Bun to eliminate the string
+      // Dead code elimination: OPENCLAUDE_VERIFY_PLAN='false' in external builds, so === 'true' check allows Bun to eliminate the string
       /* eslint-disable-next-line custom-rules/no-process-env-top-level */
       const toolName =
-        process.env.CLAUDE_CODE_VERIFY_PLAN === 'true'
+        process.env.OPENCLAUDE_VERIFY_PLAN === 'true'
           ? 'VerifyPlanExecution'
           : ''
       const content = `You have completed implementing the plan. Please call the "${toolName}" tool directly (NOT the ${AGENT_TOOL_NAME} tool or an agent) to verify that all plan items were completed correctly.`
@@ -3326,15 +3320,6 @@ export function shouldShowUserMessage(
 ): boolean {
   if (message.type !== 'user') return true
   if (message.isMeta) {
-    // Channel messages stay isMeta (for snip-tag/turn-boundary/brief-mode
-    // semantics) but render in the default transcript — the keyboard user
-    // should see what arrived. The <channel> tag in UserTextMessage handles
-    // the actual rendering.
-    if (
-      (feature('KAIROS') || feature('KAIROS_CHANNELS')) &&
-      message.origin?.kind === 'channel'
-    )
-      return true
     return false
   }
   if (message.isVisibleInTranscriptOnly && !isTranscriptMode) return false
@@ -3738,9 +3723,6 @@ export function stripSignatureBlocks(messages: Message[]): Message[] {
 
     const filtered = content.filter(block => {
       if (isThinkingBlock(block)) return false
-      if (feature('CONNECTOR_TEXT')) {
-        if (isConnectorTextBlock(block)) return false
-      }
       return true
     })
     if (filtered.length === content.length) return msg

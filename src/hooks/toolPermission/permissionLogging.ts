@@ -67,7 +67,7 @@ function sourceToString(
   source: PermissionApprovalSource | PermissionRejectionSource,
 ): string {
   if (
-    (feature('BASH_CLASSIFIER') || feature('TRANSCRIPT_CLASSIFIER')) &&
+    (feature('BASH_CLASSIFIER')) &&
     source.type === 'classifier'
   ) {
     return 'classifier'
@@ -117,7 +117,7 @@ function logApprovalEvent(
     return
   }
   if (
-    (feature('BASH_CLASSIFIER') || feature('TRANSCRIPT_CLASSIFIER')) &&
+    (feature('BASH_CLASSIFIER')) &&
     source.type === 'classifier'
   ) {
     logEvent(
@@ -181,7 +181,7 @@ function logPermissionDecision(
   args: PermissionDecisionArgs,
   permissionPromptStartTimeMs?: number,
 ): void {
-  const { tool, input, toolUseContext, messageId, toolUseID } = ctx
+  const { tool, toolUseContext, messageId, toolUseID } = ctx
   const { decision, source } = args
 
   const waiting_for_user_permission_ms =

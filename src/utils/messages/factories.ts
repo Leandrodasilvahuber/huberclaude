@@ -98,6 +98,8 @@ function baseCreateAssistantMessage({
   usage = {
     input_tokens: 0,
     output_tokens: 0,
+    output_tokens_details: null,
+    fallback_credit: null,
     cache_creation_input_tokens: 0,
     cache_read_input_tokens: 0,
     server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 },
@@ -200,6 +202,7 @@ export function createUserMessage({
   isVirtual,
   isCompactSummary,
   isCollapseSummary,
+  isLocalNotice,
   summarizeMetadata,
   toolUseResult,
   imagePermissionToolUseIds,
@@ -218,6 +221,7 @@ export function createUserMessage({
   isVirtual?: boolean
   isCompactSummary?: boolean
   isCollapseSummary?: boolean
+  isLocalNotice?: boolean
   toolUseResult?: unknown // Matches tool's `Output` type
   imagePermissionToolUseIds?: Array<string | null>
   isAgentStepLimitToolResult?: boolean
@@ -257,6 +261,7 @@ export function createUserMessage({
     isVirtual,
     isCompactSummary,
     isCollapseSummary,
+    isLocalNotice,
     summarizeMetadata,
     uuid: (uuid as UUID | undefined) || randomUUID(),
     timestamp: timestamp ?? new Date().toISOString(),

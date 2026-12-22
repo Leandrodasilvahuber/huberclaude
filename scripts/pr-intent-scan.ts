@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { captureSync } from './subprocess.ts'
 
 export type FindingSeverity = 'high' | 'medium'
 
@@ -26,7 +26,7 @@ type CliOptions = {
 
 const SELF_EXCLUDED_FILES = new Set([
   'scripts/pr-intent-scan.ts',
-  'scripts/pr-intent-scan.test.ts',
+  'scripts/test/pr-intent-scan.test.ts',
 ])
 
 const SHORTENER_DOMAINS = [
@@ -378,9 +378,7 @@ export function scanAddedLines(lines: DiffLine[]): Finding[] {
 }
 
 export function getGitDiff(baseRef: string, headRef = 'HEAD'): string {
-  const mergeBase = spawnSync('git', ['merge-base', baseRef, headRef], {
-    encoding: 'utf8',
-  })
+  const mergeBase = captureSync('git', ['merge-base', baseRef, headRef])
 
   if (mergeBase.status !== 0) {
     throw new Error(
@@ -389,10 +387,12 @@ export function getGitDiff(baseRef: string, headRef = 'HEAD'): string {
   }
 
   const base = mergeBase.stdout.trim()
-  const diff = spawnSync(
+  const diff = captureSync(
     'git',
     ['diff', '--unified=0', '--no-ext-diff', `${base}...${headRef}`],
-    { encoding: 'utf8' },
+    // Large refactors (e.g. whole-tree test moves) easily exceed the 1 MB
+    // default and would otherwise fail with ENOBUFS.
+    { maxBuffer: 64 * 1024 * 1024 },
   )
 
   if (diff.status !== 0) {

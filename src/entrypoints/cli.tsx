@@ -1,3 +1,6 @@
+// Mirror legacy CLAUDE_* env names before any startup guard or provider
+// validation reads canonical names.
+import './../utils/envRebrandBootstrap.js';
 import { feature } from 'bun:bundle';
 import {
   BACKGROUND_SESSION_CLEANUP_WORKER_ENV,
@@ -5,13 +8,10 @@ import {
   BACKGROUND_SESSION_LAUNCHER_PID_ENV,
 } from '../cli/bgRouting.js'
 import { applyChildProcessHeapOptions } from './applyChildProcessHeapOptions.js'
-import {
-  argsBeforeModelOwningSubcommand,
-  parseRootOptionValue,
-} from '../utils/printFlag.js'
+import { argsBeforeModelOwningSubcommand } from '../utils/printFlag.js'
 
 // Defensive compatibility guard for environments where globalThis.File is
-// unexpectedly absent. OpenClaude's supported runtime is Node >=22; this is
+// unexpectedly absent. The supported runtime is Node >=22.19; this is
 // not a Node 18 support guarantee. The guard is harmless on supported Node
 // versions and prevents undici's module evaluation from throwing in unusual
 // embedded/runtime setups.
@@ -37,12 +37,12 @@ if (typeof globalThis.File === 'undefined') {
   }
 }
 
-// OpenClaude: disable experimental API betas by default.
+// HuberClaude: disable experimental API betas by default.
 // Tool search (defer_loading), global cache scope, and context management
 // require internal API support not available to external accounts → 500.
-// Users can opt-in with CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=false.
+// Users can opt-in with OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS=false.
 // eslint-disable-next-line custom-rules/no-top-level-side-effects
-process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS ??= 'true'
+process.env.OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS ??= 'true'
 
 // Bugfix for corepack auto-pinning, which adds yarnpkg to peoples' package.jsons
 // eslint-disable-next-line custom-rules/no-top-level-side-effects
@@ -65,7 +65,6 @@ const SKILLS_LEADING_BOOLEAN_FLAGS = new Set([
   '--init-only',
   '--maintenance',
   '--mcp-debug',
-  '--no-chrome',
   '--no-session-persistence',
   '--replay-user-messages',
   '--strict-mcp-config',
@@ -89,7 +88,6 @@ const SKILLS_LEADING_VALUE_FLAGS = new Set([
   '--output-format',
   '--permission-mode',
   '--permission-prompt-tool',
-  '--provider',
   '--resume-session-at',
   '--session-id',
   '--settings',
@@ -116,13 +114,10 @@ const SKILLS_LEADING_MULTI_VALUE_FLAGS = new Set([
   '--add-dir',
   '--allowedTools',
   '--allowed-tools',
-  '--betas',
   '--disallowedTools',
   '--disallowed-tools',
-  '--file',
   '--mcp-config',
   '--plugin-dir',
-  '--provider-env-file',
   '--tools',
 ])
 
@@ -229,18 +224,6 @@ function getSkillsCliArgs(args: string[]): SkillsCliParseResult | undefined {
 // eslint-disable-next-line custom-rules/no-top-level-side-effects, custom-rules/no-process-env-top-level
 applyChildProcessHeapOptions(process.env, process.execArgv)
 
-// Harness-science L0 ablation baseline. Inlined here (not init.ts) because
-// BashTool/AgentTool/PowerShellTool capture DISABLE_BACKGROUND_TASKS into
-// module-level consts at import time — init() runs too late. feature() gate
-// DCEs this entire block from external builds.
-// eslint-disable-next-line custom-rules/no-top-level-side-effects, custom-rules/no-process-env-top-level
-if (feature('ABLATION_BASELINE') && process.env.CLAUDE_CODE_ABLATION_BASELINE) {
-  for (const k of ['CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_DISABLE_THINKING', 'DISABLE_INTERLEAVED_THINKING', 'DISABLE_COMPACT', 'DISABLE_AUTO_COMPACT', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS']) {
-    // eslint-disable-next-line custom-rules/no-top-level-side-effects, custom-rules/no-process-env-top-level
-    process.env[k] ??= '1';
-  }
-}
-
 /**
  * Bootstrap entrypoint - checks for special flags before loading the full CLI.
  * All imports are dynamic to minimize module evaluation for fast paths.
@@ -256,10 +239,6 @@ type CliEntrypointImporters = {
   bg: () => Promise<typeof import('../cli/bg.js')>
   bgFinalizer: () => Promise<typeof import('../cli/bgFinalizer.js')>
   providerFlag: () => Promise<typeof import('../utils/providerFlag.js')>
-  providerValidation: () => Promise<
-    typeof import('../utils/providerValidation.js')
-  >
-  envFile: () => Promise<typeof import('../utils/envFile.js')>
   config: () => Promise<typeof import('../utils/config.js')>
   managedEnv: () => Promise<typeof import('../utils/managedEnv.js')>
   flagSettings: () => Promise<
@@ -273,7 +252,6 @@ type CliEntrypointImporters = {
   >
   settings: () => Promise<typeof import('../utils/settings/settings.js')>
   cliArgs: () => Promise<typeof import('../utils/cliArgs.js')>
-  startupScreen: () => Promise<typeof import('../components/StartupScreen.js')>
   earlyInput: () => Promise<typeof import('../utils/earlyInput.js')>
   main: () => Promise<typeof import('../main.js')>
 }
@@ -283,8 +261,6 @@ const defaultCliEntrypointImporters: CliEntrypointImporters = {
   bg: () => import('../cli/bg.js'),
   bgFinalizer: () => import('../cli/bgFinalizer.js'),
   providerFlag: () => import('../utils/providerFlag.js'),
-  providerValidation: () => import('../utils/providerValidation.js'),
-  envFile: () => import('../utils/envFile.js'),
   config: () => import('../utils/config.js'),
   managedEnv: () => import('../utils/managedEnv.js'),
   flagSettings: () => import('../utils/settings/flagSettings.js'),
@@ -292,7 +268,6 @@ const defaultCliEntrypointImporters: CliEntrypointImporters = {
   agentRouting: () => import('../services/api/agentRouting.js'),
   settings: () => import('../utils/settings/settings.js'),
   cliArgs: () => import('../utils/cliArgs.js'),
-  startupScreen: () => import('../components/StartupScreen.js'),
   earlyInput: () => import('../utils/earlyInput.js'),
   main: () => import('../main.js'),
 }
@@ -345,18 +320,57 @@ export async function main(
   }
 
   const bgSessionsEnabled = isBgSessionsEnabled(options)
-  let reapplyProviderEnvFileValues = () => {}
-  let reapplyProviderFlagValues = () => {}
-  const reapplyExplicitProviderInputs = () => {
-    reapplyProviderEnvFileValues()
-    reapplyProviderFlagValues()
-  }
-
   // Fast-path for --version/-v: zero module loading needed
   if (args.length === 1 && (args[0] === '--version' || args[0] === '-v' || args[0] === '-V')) {
     // MACRO.VERSION is inlined at build time
     // biome-ignore lint/suspicious/noConsole:: intentional console output
-    console.log(`${MACRO.DISPLAY_VERSION ?? MACRO.VERSION} (HüberClaude)`);
+    console.log(`${MACRO.DISPLAY_VERSION ?? MACRO.VERSION} (HuberClaude)`);
+    return;
+  }
+
+  // Fast-path for `openclaude wait`: recognized even when BG_SESSIONS is
+  // disabled, so the CLI returns `unsupported` instead of interpreting
+  // `wait` as prompt text.
+  if (args[0] === 'wait') {
+    const {
+      profileCheckpoint
+    } = await importers.startupProfiler();
+    profileCheckpoint('cli_bg_path');
+    const bg = await importers.bg();
+    const waitExitCode = await bg.waitHandler(args.slice(1), { featureEnabled: bgSessionsEnabled });
+    // An interrupted or timed-out waiter can return while a registry read
+    // is still pending on a slow file: the pending read keeps the event
+    // loop alive, and process.exit() is deferred until the read settles,
+    // so the waiter would never terminate. (The wait-path readers refuse
+    // non-regular files, so a FIFO at a metadata or terminal-fact path
+    // can no longer stall the read — CodeRabbit #2497.) Re-raise the interrupting signal with its
+    // default disposition instead, so the process actually dies with
+    // 130/143. waitHandler already removed its own listeners, so drop any
+    // others before re-raising; the process is exiting either way. Only
+    // the interrupted outcome (130/143, which only arise from a genuine
+    // SIGINT/SIGTERM to this waiter) takes the signal path, and only the
+    // timeout outcome (124) takes the explicit-exit path below — every
+    // other outcome returns normally and exits on its own.
+    if (waitExitCode === 130 || waitExitCode === 143) {
+      if (process.platform !== 'win32') {
+        const signal = waitExitCode === 143 ? 'SIGTERM' : 'SIGINT'
+        process.removeAllListeners(signal)
+        process.kill(process.pid, signal)
+      }
+      // Windows self-signalling terminates with code 1. Exit directly
+      // there, and also use the numeric code if POSIX swallowed the signal.
+      // eslint-disable-next-line custom-rules/no-process-exit
+      process.exit(waitExitCode)
+    }
+    if (waitExitCode === 124) {
+      // A timed-out waiter can leave a registry read pending on a slow
+      // file, so exit explicitly after the timeout result is printed.
+      // The wait-path readers refuse non-regular files, so the read can
+      // no longer stall on a FIFO and the exit cannot wait on a blocked
+      // worker (CodeRabbit #2497).
+      // eslint-disable-next-line custom-rules/no-process-exit
+      process.exit(124)
+    }
     return;
   }
 
@@ -392,49 +406,6 @@ export async function main(
     return;
   }
 
-  // --provider-env-file: Load explicit environment files before any provider resolution.
-  {
-    const {
-      loadEnvFile,
-      parseProviderEnvFileArgs,
-      reapplyRememberedEnvFileValues,
-      rememberLoadedEnvFileValues,
-    } = await importers.envFile()
-    reapplyProviderEnvFileValues = reapplyRememberedEnvFileValues
-    const providerEnvFiles = parseProviderEnvFileArgs(args)
-    if (providerEnvFiles.error) {
-      // biome-ignore lint/suspicious/noConsole:: intentional error output
-      console.error(providerEnvFiles.error)
-      process.exit(1)
-    }
-    for (const filePath of providerEnvFiles.paths) {
-      try {
-        rememberLoadedEnvFileValues(loadEnvFile(filePath))
-      } catch (err: unknown) {
-        // biome-ignore lint/suspicious/noConsole:: intentional error output
-        console.error(err instanceof Error ? err.message : String(err))
-        process.exit(1)
-      }
-    }
-  }
-
-  // --provider: set provider env vars early so saved-profile resolution,
-  // validation, and the startup banner all see the intended provider/model.
-  const requestedProvider = parseRootOptionValue(args, '--provider')
-  if (requestedProvider) {
-    const {
-      applyProviderFlagFromArgs,
-      reapplyRememberedProviderFlag,
-    } = await importers.providerFlag()
-    reapplyProviderFlagValues = reapplyRememberedProviderFlag
-    const result = applyProviderFlagFromArgs(args);
-    if (result?.error) {
-      // biome-ignore lint/suspicious/noConsole:: intentional error output
-      console.error(`Error: ${result.error}`);
-      process.exit(1);
-    }
-  }
-
   // Enable configs first so we can read settings
   {
     const { enableConfigs } = await importers.config()
@@ -447,8 +418,6 @@ export async function main(
       await importers.managedEnv()
     applySafeConfigEnvironmentVariables()
   }
-  reapplyExplicitProviderInputs()
-
   // Local skills management must stay available even when provider startup
   // configuration is broken, so users can inspect/fix skills from scripts.
   const skillsCliArgs = getSkillsCliArgs(args)
@@ -471,8 +440,6 @@ export async function main(
   const parsedRootModel =
     (await importers.providerFlag()).parseModelFlag(modelOptionArgs) ?? undefined
   const hasRootModelOption = parsedRootModel !== undefined
-
-  reapplyExplicitProviderInputs()
 
   // Pane/window teammates are launched as fresh CLI processes. If the parent
   // selected a configured agentModels key, apply that route before provider
@@ -533,18 +500,9 @@ export async function main(
     earlyModelFlag =
       appliedTeammateModel ?? parsedRootModel ?? undefined
     if (!appliedTeammateModel) {
-      const result = applyModelFlagFromArgs(modelOptionArgs)
-      if (result?.error) {
-        console.error(`Error: ${result.error}`)
-        process.exit(1)
-        return
-      }
+      applyModelFlagFromArgs(modelOptionArgs)
     }
   }
-
-  const { validateProviderEnvForStartupOrExit } =
-    await importers.providerValidation()
-  await validateProviderEnvForStartupOrExit()
 
   // Clear the shell scrollback so the session header starts on a clean screen
   // (interactive TTY sessions only; print mode and subcommands stay untouched).
@@ -582,151 +540,6 @@ export async function main(
     const prompt = await getSystemPrompt([], model);
     // biome-ignore lint/suspicious/noConsole:: intentional console output
     console.log(prompt.join('\n'));
-    return;
-  }
-  if (process.argv[2] === '--claude-in-chrome-mcp') {
-    profileCheckpoint('cli_claude_in_chrome_mcp_path');
-    const {
-      runClaudeInChromeMcpServer
-    } = await import('../utils/claudeInChrome/mcpServer.js');
-    await runClaudeInChromeMcpServer();
-    return;
-  } else if (process.argv[2] === '--chrome-native-host') {
-    profileCheckpoint('cli_chrome_native_host_path');
-    const {
-      runChromeNativeHost
-    } = await import('../utils/claudeInChrome/chromeNativeHost.js');
-    await runChromeNativeHost();
-    return;
-  } else if (feature('CHICAGO_MCP') && process.argv[2] === '--computer-use-mcp') {
-    profileCheckpoint('cli_computer_use_mcp_path');
-    const {
-      runComputerUseMcpServer
-    } = await import('../utils/computerUse/mcpServer.js');
-    await runComputerUseMcpServer();
-    return;
-  }
-
-  // Fast-path for `--daemon-worker=<kind>` (internal — supervisor spawns this).
-  // Must come before the daemon subcommand check: spawned per-worker, so
-  // perf-sensitive. No enableConfigs(), no analytics sinks at this layer —
-  // workers are lean. If a worker kind needs configs/auth (assistant will),
-  // it calls them inside its run() fn.
-  if (feature('DAEMON') && args[0] === '--daemon-worker') {
-    const {
-      runDaemonWorker
-    } = await import('../daemon/workerRegistry.js');
-    await runDaemonWorker(args[1]);
-    return;
-  }
-
-  // Fast-path for `claude remote-control` (also accepts legacy `claude remote` / `claude sync` / `claude bridge`):
-  // serve local machine as bridge environment.
-  // feature() must stay inline for build-time dead code elimination;
-  // isBridgeEnabled() checks the runtime GrowthBook gate.
-  if (feature('BRIDGE_MODE') && (args[0] === 'remote-control' || args[0] === 'rc' || args[0] === 'remote' || args[0] === 'sync' || args[0] === 'bridge')) {
-    profileCheckpoint('cli_bridge_path');
-    const {
-      enableConfigs
-    } = await import('../utils/config.js');
-    enableConfigs();
-    const {
-      getBridgeDisabledReason,
-      checkBridgeMinVersion
-    } = await import('../bridge/bridgeEnabled.js');
-    const {
-      BRIDGE_LOGIN_ERROR
-    } = await import('../bridge/types.js');
-    const {
-      bridgeMain
-    } = await import('../bridge/bridgeMain.js');
-    const {
-      exitWithError
-    } = await import('../utils/process.js');
-
-    // Auth check must come before the GrowthBook gate check — without auth,
-    // GrowthBook has no user context and would return a stale/default false.
-    // getBridgeDisabledReason awaits GB init, so the returned value is fresh
-    // (not the stale disk cache), but init still needs auth headers to work.
-    const {
-      getClaudeAIOAuthTokens
-    } = await import('../utils/auth.js');
-    if (!getClaudeAIOAuthTokens()?.accessToken) {
-      exitWithError(BRIDGE_LOGIN_ERROR);
-    }
-    const disabledReason = await getBridgeDisabledReason();
-    if (disabledReason) {
-      exitWithError(`Error: ${disabledReason}`);
-    }
-    const versionError = checkBridgeMinVersion();
-    if (versionError) {
-      exitWithError(versionError);
-    }
-
-    // Bridge is a remote control feature - check policy limits
-    const {
-      waitForPolicyLimitsToLoad,
-      isPolicyAllowed
-    } = await import('../services/policyLimits/index.js');
-    await waitForPolicyLimitsToLoad();
-    if (!isPolicyAllowed('allow_remote_control')) {
-      exitWithError("Error: Remote Control is disabled by your organization's policy.");
-    }
-    await bridgeMain(args.slice(1));
-    return;
-  }
-
-  // Fast-path for `claude daemon [subcommand]`: long-running supervisor.
-  if (feature('DAEMON') && args[0] === 'daemon') {
-    profileCheckpoint('cli_daemon_path');
-    const {
-      enableConfigs
-    } = await import('../utils/config.js');
-    enableConfigs();
-    const {
-      initSinks
-    } = await import('../utils/sinks.js');
-    initSinks();
-    const {
-      daemonMain
-    } = await import('../daemon/main.js');
-    await daemonMain(args.slice(1));
-    return;
-  }
-
-  // Fast-path for template job commands.
-  if (feature('TEMPLATES') && (args[0] === 'new' || args[0] === 'list' || args[0] === 'reply')) {
-    profileCheckpoint('cli_templates_path');
-    const {
-      templatesMain
-    } = await import('../cli/handlers/templateJobs.js');
-    await templatesMain(args);
-    // process.exit (not return) — mountFleetView's Ink TUI can leave event
-    // loop handles that prevent natural exit.
-    // eslint-disable-next-line custom-rules/no-process-exit
-    process.exit(0);
-  }
-
-  // Fast-path for `claude environment-runner`: headless BYOC runner.
-  // feature() must stay inline for build-time dead code elimination.
-  if (feature('BYOC_ENVIRONMENT_RUNNER') && args[0] === 'environment-runner') {
-    profileCheckpoint('cli_environment_runner_path');
-    const {
-      environmentRunnerMain
-    } = await import('../environment-runner/main.js');
-    await environmentRunnerMain(args.slice(1));
-    return;
-  }
-
-  // Fast-path for `claude self-hosted-runner`: headless self-hosted-runner
-  // targeting the SelfHostedRunnerWorkerService API (register + poll; poll IS
-  // heartbeat). feature() must stay inline for build-time dead code elimination.
-  if (feature('SELF_HOSTED_RUNNER') && args[0] === 'self-hosted-runner') {
-    profileCheckpoint('cli_self_hosted_runner_path');
-    const {
-      selfHostedRunnerMain
-    } = await import('../self-hosted-runner/main.js');
-    await selfHostedRunnerMain(args.slice(1));
     return;
   }
 
@@ -767,7 +580,7 @@ export async function main(
   // --bare: set SIMPLE early so gates fire during module eval / commander
   // option building (not just inside the action handler).
   if (args.includes('--bare')) {
-    process.env.CLAUDE_CODE_SIMPLE = '1';
+    process.env.OPENCLAUDE_SIMPLE = '1';
   }
 
   // No special flags detected, load and run the full CLI

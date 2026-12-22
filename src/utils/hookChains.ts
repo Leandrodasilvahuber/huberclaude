@@ -7,7 +7,6 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
-import { isPolicyAllowed } from '../services/policyLimits/index.js'
 import { logForDebugging } from './debug.js'
 import { logForDiagnosticsNoPII } from './diagLogs.js'
 import { isEnvTruthy } from './envUtils.js'
@@ -22,8 +21,8 @@ import { z } from 'zod/v4'
 
 type HookEvent = (typeof HOOK_EVENTS)[number]
 
-const HOOK_CHAINS_CONFIG_ENV_PATH = 'CLAUDE_CODE_HOOK_CHAINS_CONFIG_PATH'
-const HOOK_CHAINS_ENABLED_ENV = 'CLAUDE_CODE_ENABLE_HOOK_CHAINS'
+const HOOK_CHAINS_CONFIG_ENV_PATH = 'OPENCLAUDE_HOOK_CHAINS_CONFIG_PATH'
+const HOOK_CHAINS_ENABLED_ENV = 'OPENCLAUDE_ENABLE_HOOK_CHAINS'
 const DEFAULT_HOOK_CHAINS_RELATIVE_PATH = join('.openclaude', 'hook-chains.json')
 const DEFAULT_MAX_CHAIN_DEPTH = 2
 const DEFAULT_RULE_COOLDOWN_MS = 30_000
@@ -72,15 +71,9 @@ const NotifyTeamActionSchema = HookChainActionBaseSchema.extend({
   messageTemplate: z.string().min(1).optional(),
 })
 
-const WarmRemoteCapacityActionSchema = HookChainActionBaseSchema.extend({
-  type: z.literal('warm_remote_capacity'),
-  createDefaultEnvironmentIfMissing: z.boolean().optional(),
-})
-
 const HookChainActionSchema = z.discriminatedUnion('type', [
   SpawnFallbackAgentActionSchema,
   NotifyTeamActionSchema,
-  WarmRemoteCapacityActionSchema,
 ])
 
 const HookChainRuleSchema = z.object({
@@ -140,9 +133,6 @@ export type SpawnFallbackAgentAction = z.infer<
   typeof SpawnFallbackAgentActionSchema
 >
 export type NotifyTeamAction = z.infer<typeof NotifyTeamActionSchema>
-export type WarmRemoteCapacityAction = z.infer<
-  typeof WarmRemoteCapacityActionSchema
->
 export type HookChainAction = z.infer<typeof HookChainActionSchema>
 export type HookChainRule = z.infer<typeof HookChainRuleSchema>
 export type HookChainsConfig = z.infer<typeof HookChainsConfigSchema>
@@ -194,18 +184,6 @@ export type HookChainRuntimeContext = {
     payload: Record<string, unknown>
     signal?: AbortSignal
   }) => Promise<{ sent: boolean; reason?: string; recipientCount?: number }>
-  onWarmRemoteCapacity?: (request: {
-    ruleId: string
-    eventName: HookEvent
-    outcome: HookChainOutcome
-    payload: Record<string, unknown>
-    signal?: AbortSignal
-    createDefaultEnvironmentIfMissing?: boolean
-  }) => Promise<{
-    warmed: boolean
-    environmentId?: string
-    reason?: string
-  }>
 }
 
 export type HookChainsConfigLoadResult = {
@@ -256,21 +234,6 @@ let configCache: ConfigCacheState | null = null
 const ruleCooldownUntil = new Map<string, number>()
 const dedupKeyUntil = new Map<string, number>()
 
-function getHookChainScopeKey(
-  runtime?: { dedupScope?: string | null } | null,
-  event?: { payload?: { session_id?: string | null } | null } | null,
-): string {
-  const scope = runtime?.dedupScope ?? event?.payload?.session_id
-  return scope && scope.length > 0 ? scope : '__global__'
-}
-
-function getRuleCooldownKey(
-  ruleId: string,
-  runtime?: { dedupScope?: string | null } | null,
-  event?: { payload?: { session_id?: string | null } | null } | null,
-): string {
-  return `${getHookChainScopeKey(runtime, event)}:${ruleId}`
-}
 function asAnalyticsString(
   value: string,
 ): AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS {
@@ -955,138 +918,6 @@ export async function executeNotifyTeamAction(args: {
   }
 }
 
-export async function executeWarmRemoteCapacityAction(args: {
-  action: WarmRemoteCapacityAction
-  rule: HookChainRule
-  event: HookChainEventContext
-  runtime: HookChainRuntimeContext
-}): Promise<HookChainActionExecutionResult> {
-  const { action, rule, event, runtime } = args
-
-  if (runtime.signal?.aborted) {
-    return { status: 'skipped', reason: 'aborted' }
-  }
-
-  if (!isPolicyAllowed('allow_remote_sessions')) {
-    return {
-      status: 'skipped',
-      reason: 'Remote sessions are blocked by policy',
-    }
-  }
-
-  if (runtime.onWarmRemoteCapacity) {
-    try {
-      const response = await runtime.onWarmRemoteCapacity({
-        ruleId: rule.id,
-        eventName: event.eventName,
-        outcome: event.outcome,
-        payload: normalizePayload(event.payload),
-        signal: runtime.signal,
-        createDefaultEnvironmentIfMissing:
-          action.createDefaultEnvironmentIfMissing,
-      })
-
-      if (!response.warmed) {
-        return {
-          status: 'skipped',
-          reason: response.reason ?? 'Warm remote callback declined',
-        }
-      }
-
-      return {
-        status: 'executed',
-        detail: response.environmentId
-          ? `Remote capacity warmed for environment ${response.environmentId}`
-          : 'Remote capacity warm-up completed',
-      }
-    } catch (error) {
-      return {
-        status: 'failed',
-        reason: `warm_remote_capacity callback failed: ${String(error)}`,
-      }
-    }
-  }
-
-  // MVP safety guard: if the REPL bridge is not active, skip warm-up instead
-  // of touching remote APIs. This keeps the action side-effect free when the
-  // session is local-only.
-  try {
-    const { getReplBridgeHandle } = await import('../bridge/replBridgeHandle.js')
-    if (!getReplBridgeHandle()) {
-      return {
-        status: 'skipped',
-        reason: 'Bridge is not active; warm_remote_capacity is a safe no-op',
-      }
-    }
-  } catch {
-    return {
-      status: 'skipped',
-      reason: 'Bridge status unavailable; warm_remote_capacity skipped',
-    }
-  }
-
-  // We keep warm_remote_capacity conservative in MVP:
-  // 1) verify remote prerequisites,
-  // 2) fetch selected environment metadata,
-  // 3) issue a lightweight environments list call as a controlled pre-warm path.
-  try {
-    const [{ checkBackgroundRemoteSessionEligibility }, { getEnvironmentSelectionInfo }, envApi] =
-      await Promise.all([
-        import('./background/remote/remoteSession.js'),
-        import('./teleport/environmentSelection.js'),
-        import('./teleport/environments.js'),
-      ])
-
-    const preconditions = await checkBackgroundRemoteSessionEligibility({
-      skipBundle: true,
-    })
-
-    if (preconditions.length > 0) {
-      return {
-        status: 'skipped',
-        reason: `Remote warm-up preconditions failed: ${preconditions
-          .map(item => item.type)
-          .join(', ')}`,
-      }
-    }
-
-    let selection = await getEnvironmentSelectionInfo()
-
-    if (
-      !selection.selectedEnvironment &&
-      action.createDefaultEnvironmentIfMissing === true
-    ) {
-      const created = await envApi.createDefaultCloudEnvironment(
-        'OpenClaude Self-Healing Warmup',
-      )
-      selection = {
-        availableEnvironments: [created],
-        selectedEnvironment: created,
-        selectedEnvironmentSource: null,
-      }
-    }
-
-    if (!selection.selectedEnvironment) {
-      return {
-        status: 'skipped',
-        reason: 'No eligible remote environment available for warm-up',
-      }
-    }
-
-    await envApi.fetchEnvironments()
-
-    return {
-      status: 'executed',
-      detail: `Remote warm-up checked environment ${selection.selectedEnvironment.environment_id}`,
-    }
-  } catch (error) {
-    return {
-      status: 'failed',
-      reason: `Remote warm-up failed: ${String(error)}`,
-    }
-  }
-}
-
 export function emitHookChainRuleMatched(data: {
   ruleId: string
   eventName: HookEvent
@@ -1212,13 +1043,6 @@ async function executeHookChainAction(args: {
       })
     case 'notify_team':
       return executeNotifyTeamAction({
-        action,
-        rule: args.rule,
-        event: args.event,
-        runtime: args.runtime,
-      })
-    case 'warm_remote_capacity':
-      return executeWarmRemoteCapacityAction({
         action,
         rule: args.rule,
         event: args.event,

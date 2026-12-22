@@ -129,12 +129,6 @@ export default defineGateway({
       supportsAuthHeaders: true,
     },
   },
-  preset: {
-    id: 'openrouter',
-    description: 'OpenRouter OpenAI-compatible endpoint',
-    apiKeyEnvVars: ['OPENROUTER_API_KEY'],
-    vendorId: 'openai',
-  },
   catalog: {
     source: 'hybrid',
     discovery: {
@@ -144,7 +138,9 @@ export default defineGateway({
       mapModel: mapOpenRouterModel,
     },
     discoveryCacheTtl: '1d',
-    discoveryRefreshMode: 'background-if-stale',
+    // Traz o context_length real de cada modelo (cache de 1 dia); sem isso
+    // todo modelo fora do catálogo cairia no padrão de 128k.
+    discoveryRefreshMode: 'startup',
     allowManualRefresh: true,
     models: [
       { id: 'openrouter-gpt-5-mini', apiName: 'openai/gpt-5-mini', label: 'GPT-5 Mini (via OpenRouter)', modelDescriptorId: 'gpt-5-mini' },

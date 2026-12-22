@@ -13,9 +13,8 @@ import {
 const DDG_ANOMALY_HINT =
   'DuckDuckGo scraping is rate-limited from this network. ' +
   'Run /search to configure a backend, or set EXA_API_KEY (recommended) or one of: ' +
-  'OLLAMA_BASE_URL, OLLAMA_API_KEY, FIRECRAWL_API_KEY, TAVILY_API_KEY, YOU_API_KEY, ' +
-  'JINA_API_KEY, BING_API_KEY, MOJEEK_API_KEY, LINKUP_API_KEY — ' +
-  'or use an Anthropic / Vertex / Foundry provider for native web search.'
+  'FIRECRAWL_API_KEY, TAVILY_API_KEY, YOU_API_KEY, ' +
+  'JINA_API_KEY, BING_API_KEY, MOJEEK_API_KEY, LINKUP_API_KEY.'
 
 const MAX_RETRIES = 3
 const INITIAL_BACKOFF_MS = 1000

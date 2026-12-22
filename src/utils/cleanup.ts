@@ -16,7 +16,6 @@ import { type FsOperations, getFsImplementation } from './fsOperations.js'
 import { cleanupOldImageCaches } from './imageStore.js'
 import * as lockfile from './lockfile.js'
 import { logError } from './log.js'
-import { cleanupOldVersions } from './nativeInstaller/index.js'
 import { cleanupOldPastes } from './pasteStore.js'
 import { getDefaultPlansDirectory } from './plans.js'
 import { getSettingsWithAllErrors } from './settings/allErrors.js'
@@ -66,11 +65,13 @@ type BackgroundSessionRetentionRequest =
       _afterJournalSnapshotForTesting?: () => Promise<void>
     }
 
-function getCutoffDate(): Date {
+function getCleanupPeriodDays(): number {
   const settings = getSettings_DEPRECATED() || {}
-  const cleanupPeriodDays =
-    settings.cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS
-  const cleanupPeriodMs = cleanupPeriodDays * 24 * 60 * 60 * 1000
+  return settings.cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS
+}
+
+function getCutoffDate(): Date {
+  const cleanupPeriodMs = getCleanupPeriodDays() * 24 * 60 * 60 * 1000
   return new Date(Date.now() - cleanupPeriodMs)
 }
 
@@ -590,44 +591,6 @@ export async function cleanupNpmCacheForAnthropicPackages(): Promise<void> {
   }
 }
 
-/**
- * Throttled wrapper around cleanupOldVersions for recurring cleanup in long-running sessions.
- * Uses a marker file and lock to ensure it runs at most once per 24 hours,
- * and does not block if another process is already running cleanup.
- * The regular cleanupOldVersions() should still be used for installer flows.
- */
-export async function cleanupOldVersionsThrottled(): Promise<void> {
-  const markerPath = join(getClaudeConfigHomeDir(), '.version-cleanup')
-
-  try {
-    const stat = await fs.stat(markerPath)
-    if (Date.now() - stat.mtimeMs < ONE_DAY_MS) {
-      logForDebugging('version cleanup: skipping, ran recently')
-      return
-    }
-  } catch {
-    // File doesn't exist, proceed with cleanup
-  }
-
-  try {
-    await lockfile.lock(markerPath, { retries: 0, realpath: false })
-  } catch {
-    logForDebugging('version cleanup: skipping, lock held')
-    return
-  }
-
-  logForDebugging('version cleanup: starting (throttled)')
-
-  try {
-    await cleanupOldVersions()
-    await fs.writeFile(markerPath, new Date().toISOString())
-  } catch (error) {
-    logError(error as Error)
-  } finally {
-    await lockfile.unlock(markerPath, { realpath: false }).catch(() => {})
-  }
-}
-
 export async function cleanupOldMessageFilesInBackground(): Promise<void> {
   // If settings have validation errors but the user explicitly set cleanupPeriodDays,
   // skip cleanup entirely rather than falling back to the default (30 days).
@@ -651,9 +614,6 @@ export async function cleanupOldMessageFilesInBackground(): Promise<void> {
   const removedWorktrees = await cleanupStaleAgentWorktrees(getCutoffDate())
   if (removedWorktrees > 0) {
     logEvent('tengu_worktree_cleanup', { removed: removedWorktrees })
-  }
-  if (process.env.USER_TYPE === 'ant') {
-    await cleanupNpmCacheForAnthropicPackages()
   }
 }
 
@@ -727,12 +687,10 @@ async function runWithBackgroundRetentionThrottle(
       return false
     }
   }
-  let locked = false
   try {
     if (await markerIsFresh()) return 'skipped'
     await fs.mkdir(dirname(markerPath), { recursive: true })
     await lockfile.lock(markerPath, { retries: 0, realpath: false })
-    locked = true
   } catch {
     return 'skipped'
   }
@@ -751,9 +709,7 @@ async function runWithBackgroundRetentionThrottle(
     logError(error instanceof Error ? error : new Error(String(error)))
     return 'failed'
   } finally {
-    if (locked) {
-      await lockfile.unlock(markerPath, { realpath: false }).catch(() => {})
-    }
+    await lockfile.unlock(markerPath, { realpath: false }).catch(() => {})
   }
 }
 

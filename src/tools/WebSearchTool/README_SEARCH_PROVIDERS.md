@@ -1,6 +1,6 @@
 # Web Search Providers
 
-OpenClaude supports multiple search backends through a provider adapter system.
+HuberClaude supports multiple search backends through a provider adapter system.
 
 **Exa is the default search backend.** With no configuration at all, web search
 runs on Exa's keyless free tier. Add an `EXA_API_KEY` for higher limits; any other
@@ -36,7 +36,6 @@ instead.
 | Provider | Env Var | Auth Header | Method |
 |---|---|---|---|
 | Custom API | `WEB_SEARCH_API` | Configurable | GET/POST |
-| Ollama | Active Ollama route or `OLLAMA_API_KEY` | Local sign-in / `Authorization: Bearer` | POST |
 | SearXNG | `WEB_PROVIDER=searxng` | — | GET |
 | Google | `WEB_PROVIDER=google` + `GOOGLE_CSE_ID` | *(query param `?key=`)* | GET |
 | Brave (preset) | `WEB_PROVIDER=brave` | `X-Subscription-Token` | GET |
@@ -46,6 +45,8 @@ instead.
 | Tavily | `TAVILY_API_KEY` | `Authorization: Bearer` | POST |
 | Exa (default) | `EXA_API_KEY` | `x-api-key` | POST |
 | Exa free tier | *(none — zero-config default)* | — | POST |
+| AnySearch (explicit only) | `ANYSEARCH_API_KEY` (optional) | `Authorization: Bearer` when set | POST |
+| Keenable (explicit only) | `KEENABLE_API_KEY` (optional) | `X-API-Key` when set | POST |
 | You.com | `YOU_API_KEY` | `X-API-Key` | GET |
 | Jina | `JINA_API_KEY` | `Authorization: Bearer` | GET |
 | Bing | `BING_API_KEY` | `Ocp-Apim-Subscription-Key` | GET |
@@ -80,26 +81,25 @@ export WEB_SEARCH_API=https://search.example.com/search
 | Mode | Behavior |
 |---|---|
 | `auto` (default) | Try all configured providers in order, fall through on failure |
-| `ollama` | Local signed-in Ollama, then hosted Ollama when `OLLAMA_API_KEY` is set; throws if both fail |
 | `tavily` | Tavily only — throws on failure |
 | `exa` | Exa only — keyed API when `EXA_API_KEY` is set, otherwise the free tier; throws on failure |
+| `anysearch` | AnySearch only — anonymous without a key, Bearer authentication with one; throws on failure |
+| `keenable` | Keenable only — keyless endpoint without a key, keyed endpoint with one; throws on failure |
 | `brave` | Brave only — throws on failure |
 | `custom` | Custom API only — throws on failure. **Not in the auto chain** — must be explicitly selected |
 | `firecrawl` | Firecrawl only — throws on failure |
 | `ddg` | DuckDuckGo only — throws on failure |
-| `native` | Anthropic native / Codex only |
 
-**Auto mode priority:** exa → ollama → firecrawl → tavily → you → jina → brave → bing → mojeek → linkup → exa free tier → ddg
+**Auto mode priority:** exa → firecrawl → tavily → you → jina → brave → bing → mojeek → linkup → exa free tier → ddg
 
 Each entry is only tried when it is configured (has its key or route). Keyed Exa
 leads the chain; any other keyed backend still runs before the keyless Exa free
 tier, and DuckDuckGo is the last resort.
 
-In `auto` mode, providers with built-in web search (Anthropic first-party,
-Vertex, Foundry, Codex) keep using it. Set `WEB_SEARCH_PROVIDER=exa` to use Exa
-there too.
-
 > **Note:** The `custom` provider is excluded from the `auto` chain. It is only used when `WEB_SEARCH_PROVIDER=custom` is explicitly set. This prevents the generic outbound provider from silently becoming the default backend.
+
+AnySearch and Keenable are also explicit-only: selecting them does not change the existing `auto` chain.
+
 
 ```bash
 # Fail loudly if Tavily is down (don't silently switch backends)
@@ -121,26 +121,25 @@ Invalid, fractional, zero, negative, or very large values fall back to 15s. Cust
 
 ## Provider Request & Response Formats
 
-### Ollama
+### AnySearch
 
-When the active route resolves to Ollama, OpenClaude first calls the configured server's signed-in proxy:
+Run `/search anysearch` to use its general web search without a key, or `/search key anysearch` to add an optional key through hidden input. Anonymous access has lower service limits. `/search remove-key anysearch` removes a key saved by `/search`; keys from the shell or `settings.json` remain controlled by those sources.
 
-```text
-POST http://localhost:11434/api/experimental/web_search
-Content-Type: application/json
+`ANYSEARCH_MAX_RESULTS` accepts an integer from 1 to 10 (default 10). Invalid values use 10. General search sends `query` and `max_results` to `POST https://api.anysearch.com/v1/search`. Results come from `data.results`; HuberClaude reports HTTP and business-code failures separately from an empty result list. A key, when present, is sent only as `Authorization: Bearer <key>` to that endpoint.
 
+```json
 {"query":"search terms","max_results":10}
 ```
 
-If that request fails and `OLLAMA_API_KEY` is set, it retries the hosted API with `Authorization: Bearer $OLLAMA_API_KEY`. The key is never sent to the local server.
+### Keenable
 
-```text
-POST https://ollama.com/api/web_search
-Authorization: Bearer $OLLAMA_API_KEY
-Content-Type: application/json
+Run `/search keenable` to use it without a key, or `/search key keenable` to add an optional key through hidden input. Keyless access is rate-limited per IP; a key lifts those limits. `/search remove-key keenable` removes a key saved by `/search`; keys from the shell or `settings.json` remain controlled by those sources.
+
+Without a key, HuberClaude sends `query` and `max_results` (10) to `POST https://api.keenable.ai/v1/search/public` with an `X-Keenable-Title: HuberClaude` header. With `KEENABLE_API_KEY` set, the same body goes to `POST https://api.keenable.ai/v1/search` with the key in `X-API-Key`. Result text comes from each result's `snippet` (or its `description` when there is no snippet), flattened to one line and capped at 800 characters. Domain filters are applied to the returned hits.
+
+```json
+{"query":"search terms","max_results":10}
 ```
-
-Both endpoints return structured `results` containing `title`, `url`, and `content`. Use `WEB_SEARCH_PROVIDER=ollama` to select only this local-to-hosted Ollama chain; in `auto` mode, another configured search backend is tried if Ollama search fails.
 
 ### Tavily
 
@@ -211,7 +210,7 @@ Content-Type: application/json
 
 ### Exa Free Tier (Zero-Config Default)
 
-No configuration needed. When no `EXA_API_KEY` is set, OpenClaude calls Exa's
+No configuration needed. When no `EXA_API_KEY` is set, HuberClaude calls Exa's
 hosted endpoint, which serves a free tier with a per-IP requests-per-second limit
 and a daily quota. Concurrent searches are spaced automatically. When the limit is
 hit, `auto` mode falls through to DuckDuckGo and skips the free tier for the next

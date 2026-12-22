@@ -8,7 +8,7 @@ Uma chave de API, milhares de modelos e um fluxo de trabalho feito para o
 terminal: prompts, ferramentas, agentes, MCP, comandos de barra e saída em
 streaming.
 
-O HüberClaude é um fork do [OpenClaude](https://github.com/Gitlawb/openclaude).
+O HüberClaude é um fork do [OpenClaude](https://github.com/Twigpine/openclaude).
 Enquanto o OpenClaude suporta vários provedores, o HüberClaude faz uma coisa só:
 roda no OpenRouter e tenta gastar o mínimo possível de tokens.
 
@@ -57,7 +57,7 @@ de manter e mais fácil de entender.
 
 ### Instalar a partir do código-fonte
 
-O HüberClaude precisa do Node.js `>=22.0.0` para rodar. O build usa o Bun `1.3.13` ou mais recente.
+O HüberClaude precisa do Node.js `>=22.19.0` para rodar. O build usa o Bun da versão em `.bun-version`.
 
 ```bash
 git clone https://github.com/Leandrodasilvahuber/huberclaude.git
@@ -73,12 +73,11 @@ funciona no mesmo terminal.
 
 ### Instalar pelos pacotes Linux (.deb e .rpm)
 
-Por padrão, os pacotes usam o **Node.js do sistema** (requer Node.js >= 22,
-instalado automaticamente como dependência do `.deb`/`.rpm`). Eles instalam o
-comando `huberclaude` em `/usr/bin`, disponível para todos os usuários, mais um
-atalho no menu de aplicativos. Se preferir um pacote **autocontido** com o
-Node.js embutido, gere com `WITH_NODE=1 scripts/build-deb.sh` — nesse caso não
-precisa instalar Node nem npm.
+Por padrão, o `.deb` é **autocontido**: já traz o Node.js embutido, então não
+precisa instalar Node nem npm. Ele instala o comando `huber` em `/usr/bin`,
+disponível para todos os usuários, mais um atalho no menu de aplicativos. Para um
+pacote menor, que usa o Node.js do sistema (>= 22), gere com
+`WITH_NODE=0 scripts/build-deb.sh`.
 
 ```bash
 sudo apt install ./huberclaude_*_amd64.deb      # Debian, Ubuntu, Mint
@@ -91,8 +90,7 @@ nova (Ubuntu 20.04+, Debian 10+, Fedora, RHEL 8+); não roda em Alpine.
 
 Para gerar os pacotes: `bun run build`, depois `scripts/build-deb.sh` e, para o
 `.rpm`, `scripts/build-rpm.sh` (veja o cabeçalho do script para rodar dentro de um
-contêiner Fedora). Para um `.deb` com o Node.js embutido (pacote autocontido,
-sem dependência de Node no sistema), use `WITH_NODE=1 scripts/build-deb.sh`.
+contêiner Fedora).
 O roteiro `packaging/test-install.sh` valida a instalação, a execução e a
 remoção dentro de contêineres descartáveis.
 
@@ -198,7 +196,7 @@ passos de ferramenta dos subagentes com `maxSteps`. Veja
 
 ## Desenvolvimento
 
-Use Node.js `>=22.0.0` e Bun `1.3.13` ou mais recente.
+Use Node.js `>=22.19.0` e o Bun da versão em `.bun-version`.
 
 ```bash
 bun install
@@ -211,7 +209,6 @@ node dist/cli.mjs
 - `bun test caminho/do/arquivo.test.ts`: execução focada
 - `bun run typecheck`: checagem de tipos do TypeScript
 - `bun run smoke`: testes de fumaça
-- `bun run web:build`: build do site de documentação em `web/`
 
 Veja [CONTRIBUTING.md](CONTRIBUTING.md#validation) para o contrato completo de
 validação antes do push.
@@ -221,7 +218,6 @@ validação antes do push.
 - `src/` - núcleo do CLI e runtime
 - `scripts/` - scripts de build, verificação e manutenção
 - `docs/` - documentação de configuração e para contribuidores
-- `web/` - site de documentação
 - `bin/` - pontos de entrada do launcher do CLI
 
 ## Projeto sem fins lucrativos
@@ -237,7 +233,7 @@ Se você acredita ter encontrado um problema de segurança, veja [SECURITY.md](S
 
 ## Aviso legal
 
-O HüberClaude é um fork independente do [OpenClaude](https://github.com/Gitlawb/openclaude).
+O HüberClaude é um fork independente do [OpenClaude](https://github.com/Twigpine/openclaude).
 Não é afiliado, endossado nem patrocinado pela Anthropic, pelo OpenRouter ou pela Z.ai.
 
 O OpenClaude se originou do código-fonte do Claude Code. "Claude" e "Claude Code"

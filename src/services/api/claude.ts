@@ -1,3 +1,4 @@
+import { feature } from 'bun:bundle'
 import type {
   BetaContentBlock,
   BetaContentBlockParam,
@@ -20,20 +21,8 @@ import type {
 import type { TextBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import type { Stream } from '@anthropic-ai/sdk/streaming.mjs'
 import { randomUUID } from 'crypto'
-import {
-  prepareImagesForAnthropicRequest,
-  usesAnthropicImageLimits,
-} from '../../utils/requestImageValidation.js'
-import {
-  getAPIProvider,
-  isFirstPartyAnthropicBaseUrl,
-  isGithubNativeAnthropicMode,
-} from 'src/utils/model/providers.js'
-import {
-  getAttributionHeader,
-  getCLISyspromptPrefix,
-  isAttributionHeaderEnabled,
-} from '../../constants/system.js'
+import { getAPIProvider } from 'src/utils/model/providers.js'
+import { getCLISyspromptPrefix } from '../../constants/system.js'
 import {
   getEmptyToolPermissionContext,
   type QueryChainTracking,
@@ -46,7 +35,6 @@ import type { AgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
 import {
   type ConnectorTextBlock,
   type ConnectorTextDelta,
-  isConnectorTextBlock,
 } from '../../types/connectorText.js'
 import type {
   AssistantMessage,
@@ -61,23 +49,16 @@ import {
   splitSysPromptPrefix,
   toolToAPISchema,
 } from '../../utils/api.js'
-import { getOauthAccountInfo } from '../../utils/auth.js'
 import {
   getStreamingAbortMessage,
   isExpectedSideTaskAbortReason,
   normalizeAbortReason,
   shouldCreateUserInterruptionMessage,
 } from '../../utils/abortReasons.js'
-import {
-  getBedrockExtraBodyParamsBetas,
-  getMergedBetas,
-  getModelBetas,
-} from '../../utils/betas.js'
 import { getOrCreateUserID } from '../../utils/config.js'
 import {
   CAPPED_DEFAULT_MAX_TOKENS,
   getModelMaxOutputTokens,
-  getSonnet1mExpTreatmentEnabled,
   shouldUseIntegrationRuntimeLimits,
 } from '../../utils/context.js'
 import { resolveAppliedEffort } from '../../utils/effort.js'
@@ -95,66 +76,35 @@ import {
   stripCallerFieldFromAssistantMessage,
   stripToolReferenceBlocksFromUserMessage,
 } from '../../utils/messages.js'
-import {
-  getDefaultOpusModel,
-  getDefaultSonnetModel,
-  getSmallFastModel,
-  isNonCustomOpusModel,
-} from '../../utils/model/model.js'
+import { getSmallFastModel } from '../../utils/model/model.js'
 import {
   asSystemPrompt,
   type SystemPrompt,
 } from '../../utils/systemPromptType.js'
 import { tokenCountFromLastAPIResponse } from '../../utils/tokens.js'
 import { getDynamicConfig_BLOCKS_ON_INIT } from '../analytics/growthbook.js'
-import {
-  currentLimits,
-  extractQuotaStatusFromError,
-  extractQuotaStatusFromHeaders,
-} from '../claudeAiLimits.js'
 import { getAPIContextManagement } from '../compact/apiMicrocompact.js'
 import { getApiTimeoutMs, getStreamIdleTimeoutMs } from './openaiShim.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
-  ? (require('../../utils/permissions/autoModeState.js') as typeof import('../../utils/permissions/autoModeState.js'))
-  : null
 
-import { feature } from 'bun:bundle'
 import type { ClientOptions } from '@anthropic-ai/sdk'
 import {
   APIError,
   APIUserAbortError,
 } from '@anthropic-ai/sdk/error'
 import {
-  getAfkModeHeaderLatched,
   getCacheEditingHeaderLatched,
-  getFastModeHeaderLatched,
   getLastApiCompletionTimestamp,
-  getSdkBetas,
   getPromptCache1hAllowlist,
   getPromptCache1hEligible,
   getSessionId,
   getThinkingClearLatched,
-  setAfkModeHeaderLatched,
-  setCacheEditingHeaderLatched,
-  setFastModeHeaderLatched,
   setLastMainRequestId,
   setPromptCache1hAllowlist,
   setPromptCache1hEligible,
   setThinkingClearLatched,
 } from 'src/bootstrap/state.js'
-import {
-  AFK_MODE_BETA_HEADER,
-  CONTEXT_1M_BETA_HEADER,
-  CONTEXT_MANAGEMENT_BETA_HEADER,
-  EFFORT_BETA_HEADER,
-  FAST_MODE_BETA_HEADER,
-  PROMPT_CACHING_SCOPE_BETA_HEADER,
-  REDACT_THINKING_BETA_HEADER,
-  STRUCTURED_OUTPUTS_BETA_HEADER,
-  TASK_BUDGETS_BETA_HEADER,
-} from 'src/constants/betas.js'
 import type { QuerySource } from 'src/constants/querySource.js'
 import type { Notification } from 'src/context/notifications.js'
 import { addToTotalSessionCost } from 'src/cost-tracker.js'
@@ -168,17 +118,7 @@ import {
   modelSupportsAdvisor,
 } from 'src/utils/advisor.js'
 import { getAgentContext } from 'src/utils/agentContext.js'
-import { applyAnthropicAttributionPolicy } from 'src/utils/anthropicAttribution.js'
-import { isClaudeAISubscriber } from 'src/utils/auth.js'
-import {
-  getToolSearchBetaHeader,
-  modelSupportsStructuredOutputs,
-  shouldIncludeFirstPartyOnlyBetas,
-  shouldUseGlobalCacheScope,
-} from 'src/utils/betas.js'
-import { CLAUDE_IN_CHROME_MCP_SERVER_NAME } from 'src/utils/claudeInChrome/common.js'
-import { CHROME_TOOL_SEARCH_INSTRUCTIONS } from 'src/utils/claudeInChrome/prompt.js'
-import { COMPACT_MAX_OUTPUT_TOKENS, getContextWindowForModel, getMaxThinkingTokensForModel } from 'src/utils/context.js'
+import { getMaxThinkingTokensForModel } from 'src/utils/context.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
 import {
@@ -190,20 +130,13 @@ import {
 } from 'src/utils/interruptionTrace.js'
 import { type EffortValue, modelSupportsEffort } from 'src/utils/effort.js'
 import type { QueryLifecycleOperationTracker } from 'src/utils/queryLifecycle.js'
-import {
-  isFastModeAvailable,
-  isFastModeCooldown,
-  isFastModeEnabled,
-  isFastModeSupportedByModel,
-} from 'src/utils/fastMode.js'
 import { returnValue } from 'src/utils/generators.js'
 import { headlessProfilerCheckpoint } from 'src/utils/headlessProfiler.js'
-import { isMcpInstructionsDeltaEnabled } from 'src/utils/mcpInstructionsDelta.js'
 import { calculateUSDCost } from 'src/utils/modelCost.js'
 import { endQueryProfile, queryCheckpoint } from 'src/utils/queryProfiler.js'
 import {
-  modelSupportsAdaptiveThinking,
   shouldUseThinkingForModel,
+  useAdaptiveThinkingForModel,
   type ThinkingConfig,
 } from 'src/utils/thinking.js'
 import {
@@ -212,7 +145,6 @@ import {
   isToolSearchEnabled,
 } from 'src/utils/toolSearch.js'
 import { API_MAX_MEDIA_PER_REQUEST } from '../../constants/apiLimits.js'
-import { ADVISOR_BETA_HEADER } from '../../constants/betas.js'
 import {
   formatDeferredToolLine,
   isDeferredTool,
@@ -222,8 +154,8 @@ import { count } from '../../utils/array.js'
 import { insertBlockAfterToolResults } from '../../utils/contentArray.js'
 import { validateBoundedIntEnvVar } from '../../utils/envValidation.js'
 import { safeParseJSON } from '../../utils/json.js'
-import { getInferenceProfileBackingModel } from '../../utils/model/bedrock.js'
 import {
+  isSamplingParametersRejected,
   normalizeModelStringForAPI,
   parseUserSpecifiedModel,
 } from '../../utils/model/model.js'
@@ -244,10 +176,8 @@ import {
   pinCacheEdits,
 } from '../compact/microCompact.js'
 import { getInitializationStatus } from '../lsp/manager.js'
-import { isToolFromMcpServer } from '../mcp/utils.js'
 import { withStreamingVCR, withVCR } from '../vcr.js'
-import { resolveCurrentAnthropicAttributionPolicy } from './authRouting.js'
-import { CLIENT_REQUEST_ID_HEADER, getAnthropicClient } from './client.js'
+import { getAnthropicClient } from './client.js'
 import {
   API_ERROR_MESSAGE_PREFIX,
   CUSTOM_OFF_SWITCH_MESSAGE,
@@ -289,7 +219,7 @@ class StreamIdleTimeoutError extends Error {
 
 /**
  * Assemble the extra body parameters for the API request, based on the
- * CLAUDE_CODE_EXTRA_BODY environment variable if present and on any beta
+ * OPENCLAUDE_EXTRA_BODY environment variable if present and on any beta
  * headers (primarily for Bedrock requests).
  *
  * @param betaHeaders - An array of beta headers to include in the request.
@@ -297,7 +227,7 @@ class StreamIdleTimeoutError extends Error {
  */
 export function getExtraBodyParams(betaHeaders?: string[]): JsonObject {
   // Parse user's extra body parameters first
-  const extraBodyStr = process.env.CLAUDE_CODE_EXTRA_BODY
+  const extraBodyStr = process.env.OPENCLAUDE_EXTRA_BODY
   let result: JsonObject = {}
 
   if (extraBodyStr) {
@@ -312,30 +242,16 @@ export function getExtraBodyParams(betaHeaders?: string[]): JsonObject {
         result = { ...(parsed as JsonObject) }
       } else {
         logForDebugging(
-          `CLAUDE_CODE_EXTRA_BODY env var must be a JSON object, but was given ${extraBodyStr}`,
+          `OPENCLAUDE_EXTRA_BODY env var must be a JSON object, but was given ${extraBodyStr}`,
           { level: 'error' },
         )
       }
     } catch (error) {
       logForDebugging(
-        `Error parsing CLAUDE_CODE_EXTRA_BODY: ${errorMessage(error)}`,
+        `Error parsing OPENCLAUDE_EXTRA_BODY: ${errorMessage(error)}`,
         { level: 'error' },
       )
     }
-  }
-
-  // Anti-distillation: send fake_tools opt-in for 1P CLI only
-  if (
-    feature('ANTI_DISTILLATION_CC')
-      ? process.env.CLAUDE_CODE_ENTRYPOINT === 'cli' &&
-        shouldIncludeFirstPartyOnlyBetas() &&
-        getFeatureValue_CACHED_MAY_BE_STALE(
-          'tengu_anti_distill_fake_tool_injection',
-          false,
-        )
-      : false
-  ) {
-    result.anti_distillation = ['fake_tools']
   }
 
   // Handle beta headers if provided
@@ -357,46 +273,7 @@ export function getExtraBodyParams(betaHeaders?: string[]): JsonObject {
 }
 
 export function getPromptCachingEnabled(model: string): boolean {
-  // Prompt caching is an Anthropic-specific feature. Third-party providers
-  // do not understand cache_control blocks and strict backends (e.g. Azure
-  // Foundry) reject or flag requests that contain them.
-  //
-  // Exception: when the GitHub provider is configured in native Anthropic API
-  // mode (CLAUDE_CODE_GITHUB_ANTHROPIC_API=1), requests are sent in Anthropic
-  // format, so cache_control blocks are supported.
-  const provider = getAPIProvider()
-  const isNativeGithub = isGithubNativeAnthropicMode(model)
-  if (
-    (provider !== 'firstParty' || !isFirstPartyAnthropicBaseUrl()) &&
-    provider !== 'bedrock' &&
-    provider !== 'vertex' &&
-    !isNativeGithub
-  ) {
-    return false
-  }
-
-  // Global disable takes precedence
-  if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING)) return false
-
-  // Check if we should disable for small/fast model
-  if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_HAIKU)) {
-    const smallFastModel = getSmallFastModel()
-    if (model === smallFastModel) return false
-  }
-
-  // Check if we should disable for default Sonnet
-  if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_SONNET)) {
-    const defaultSonnet = getDefaultSonnetModel()
-    if (model === defaultSonnet) return false
-  }
-
-  // Check if we should disable for default Opus
-  if (isEnvTruthy(process.env.DISABLE_PROMPT_CACHING_OPUS)) {
-    const defaultOpus = getDefaultOpusModel()
-    if (model === defaultOpus) return false
-  }
-
-  return true
+  return false
 }
 
 export function getCacheControl({
@@ -435,23 +312,13 @@ export function getCacheControl({
  * TTLs when GrowthBook's disk cache updates mid-request.
  */
 function should1hCacheTTL(querySource?: QuerySource): boolean {
-  // 3P Bedrock users get 1h TTL when opted in via env var — they manage their own billing
-  // No GrowthBook gating needed since 3P users don't have GrowthBook configured
-  if (
-    getAPIProvider() === 'bedrock' &&
-    isEnvTruthy(process.env.ENABLE_PROMPT_CACHING_1H_BEDROCK)
-  ) {
-    return true
-  }
-
   // Latch eligibility in bootstrap state for session stability — prevents
   // mid-session overage flips from changing the cache_control TTL, which
   // would bust the server-side prompt cache (~20K tokens per flip).
   let userEligible = getPromptCache1hEligible()
   if (userEligible === null) {
     userEligible =
-      process.env.USER_TYPE === 'ant' ||
-      (isClaudeAISubscriber() && !currentLimits.isUsingOverage)
+      false
     setPromptCache1hEligible(userEligible)
   }
   if (!userEligible) return false
@@ -485,76 +352,30 @@ function configureEffortParams(
   effortValue: Exclude<EffortValue, 'ultracode'> | undefined,
   outputConfig: BetaOutputConfig,
   extraBodyParams: Record<string, unknown>,
-  betas: string[],
   model: string,
 ): void {
   if (!modelSupportsEffort(model) || 'effort' in outputConfig) {
     return
   }
 
-  if (effortValue === undefined) {
-    betas.push(EFFORT_BETA_HEADER)
-  } else if (typeof effortValue === 'string') {
+  if (typeof effortValue === 'string') {
     // Send string effort level as is
     outputConfig.effort = effortValue
-    betas.push(EFFORT_BETA_HEADER)
-  } else if (process.env.USER_TYPE === 'ant') {
-    // Numeric effort override - internal-only (uses anthropic_internal)
-    const existingInternal =
-      (extraBodyParams.anthropic_internal as Record<string, unknown>) || {}
-    extraBodyParams.anthropic_internal = {
-      ...existingInternal,
-      effort_override: effortValue,
-    }
   }
 }
 
-// output_config.task_budget — API-side token budget awareness for the model.
-// Stainless SDK types don't yet include task_budget on BetaOutputConfig, so we
-// define the wire shape locally and cast. The API validates on receipt; see
-// api/api/schemas/messages/request/output_config.py:12-39 in the monorepo.
-// Beta: task-budgets-2026-03-13 (EAP, claude-strudel-eap only as of Mar 2026).
-type TaskBudgetParam = {
-  type: 'tokens'
-  total: number
-  remaining?: number
-}
-
-export function configureTaskBudgetParams(
-  taskBudget: Options['taskBudget'],
-  outputConfig: BetaOutputConfig & { task_budget?: TaskBudgetParam },
-  betas: string[],
-): void {
-  if (
-    !taskBudget ||
-    'task_budget' in outputConfig ||
-    !shouldIncludeFirstPartyOnlyBetas()
-  ) {
-    return
-  }
-  outputConfig.task_budget = {
-    type: 'tokens',
-    total: taskBudget.total,
-    ...(taskBudget.remaining !== undefined && {
-      remaining: taskBudget.remaining,
-    }),
-  }
-  if (!betas.includes(TASK_BUDGETS_BETA_HEADER)) {
-    betas.push(TASK_BUDGETS_BETA_HEADER)
-  }
-}
 
 export function getAPIMetadata() {
   // https://docs.google.com/document/d/1dURO9ycXXQCBS0V4Vhl4poDBRgkelFc5t2BNPoEgH5Q/edit?tab=t.0#heading=h.5g7nec5b09w5
   let extra: JsonObject = {}
-  const extraStr = process.env.CLAUDE_CODE_EXTRA_METADATA
+  const extraStr = process.env.OPENCLAUDE_EXTRA_METADATA
   if (extraStr) {
     const parsed = safeParseJSON(extraStr, false)
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       extra = parsed as JsonObject
     } else {
       logForDebugging(
-        `CLAUDE_CODE_EXTRA_METADATA env var must be a JSON object, but was given ${extraStr}`,
+        `OPENCLAUDE_EXTRA_METADATA env var must be a JSON object, but was given ${extraStr}`,
         { level: 'error' },
       )
     }
@@ -565,7 +386,7 @@ export function getAPIMetadata() {
       ...extra,
       device_id: getOrCreateUserID(),
       // Only include OAuth account UUID when actively using OAuth authentication
-      account_uuid: getOauthAccountInfo()?.accountUuid ?? '',
+      account_uuid: '',
       session_id: getSessionId(),
     }),
   }
@@ -581,9 +402,7 @@ export async function verifyApiKey(
   }
 
   try {
-    // WARNING: if you change this to use a non-Haiku model, this request will fail in 1P unless it uses getCLISyspromptPrefix.
     const model = getSmallFastModel()
-    const betas = getModelBetas(model)
     return await returnValue(
       withRetry(
         () =>
@@ -600,8 +419,7 @@ export async function verifyApiKey(
             model,
             max_tokens: 1,
             messages,
-            temperature: 1,
-            ...(betas.length > 0 && { betas }),
+            ...(!isSamplingParametersRejected(model) && { temperature: 1 }),
             metadata: getAPIMetadata(),
             ...getExtraBodyParams(),
           })
@@ -701,8 +519,7 @@ export function assistantMessageToMessageParam(
           ..._,
           ...(i === message.message.content.length - 1 &&
           _.type !== 'thinking' &&
-          _.type !== 'redacted_thinking' &&
-          (feature('CONNECTOR_TEXT') ? !isConnectorTextBlock(_) : true)
+          _.type !== 'redacted_thinking'
             ? enablePromptCaching
               ? { cache_control: getCacheControl({ querySource }) }
               : {}
@@ -731,6 +548,7 @@ export type Options = {
   querySource: QuerySource
   agents: AgentDefinition[]
   allowedAgentTypes?: string[]
+  replPrimitiveToolNames?: readonly string[]
   hasAppendSystemPrompt: boolean
   fetchOverride?: ClientOptions['fetch']
   enablePromptCaching?: boolean
@@ -903,7 +721,7 @@ export function getNonstreamingFallbackTimeoutMs(): number {
   // context-specific default (shorter on remote to stay under CCR's idle-kill).
   return getApiTimeoutMs(
     process.env,
-    isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) ? 120_000 : 300_000,
+    300_000,
   )
 }
 
@@ -1012,7 +830,6 @@ export async function* executeNonStreamingRequest(
       model: retryOptions.model,
       fallbackModel: retryOptions.fallbackModel,
       thinkingConfig: retryOptions.thinkingConfig,
-      ...(isFastModeEnabled() && { fastMode: retryOptions.fastMode }),
       signal: retryOptions.signal,
       initialConsecutive529Errors: retryOptions.initialConsecutive529Errors,
       querySource: retryOptions.querySource,
@@ -1130,39 +947,6 @@ export function stripExcessMediaItems(
   }) as (UserMessage | AssistantMessage)[]
 }
 
-/**
- * Tool-history compression routing for Anthropic-native transports (exported
- * for focused tests — queryModel itself needs a live client to exercise).
- * Native transports (first-party, Bedrock, Vertex, GitHub-native-Anthropic)
- * compress only while prompt caching is inactive: retroactive tier rewrites
- * diverge the cached request prefix and cost more than they save. Requests
- * carrying a per-agent providerOverride are shim-routed and compress at the
- * shim layer instead.
- */
-export function shouldCompressNativeToolHistory(options: {
-  apiProvider: string
-  // firstParty alone is not enough: a custom ANTHROPIC_BASE_URL (proxy /
-  // compatible endpoint) also reports firstParty, but getPromptCachingEnabled
-  // already returns false there — treating it as native would compress every
-  // request against an endpoint we make no assumptions about. Mirror the
-  // same base-URL guard prompt caching itself uses.
-  isFirstPartyBaseUrl: boolean
-  isGithubNativeAnthropic: boolean
-  hasProviderOverride: boolean
-  promptCachingEnabled: boolean
-}): boolean {
-  const isNativeTransport =
-    (options.apiProvider === 'firstParty' && options.isFirstPartyBaseUrl) ||
-    options.apiProvider === 'bedrock' ||
-    options.apiProvider === 'vertex' ||
-    options.isGithubNativeAnthropic
-  return (
-    isNativeTransport &&
-    !options.hasProviderOverride &&
-    !options.promptCachingEnabled
-  )
-}
-
 async function* queryModel(
   messages: Message[],
   systemPrompt: SystemPrompt,
@@ -1194,9 +978,7 @@ async function* queryModel(
   // init (~10ms). For non-Opus models (haiku, sonnet) this skips the await
   // entirely. Subscribers don't hit this path at all.
   if (
-    isFirstPartyAnthropicBaseUrl() &&
-    !isClaudeAISubscriber() &&
-    isNonCustomOpusModel(options.model) &&
+    false &&
     (
       await getDynamicConfig_BLOCKS_ON_INIT<{ activated: boolean }>(
         'tengu-off-switch',
@@ -1221,11 +1003,7 @@ async function* queryModel(
   const previousRequestId = getPreviousRequestIdFromMessages(messages)
 
   const resolvedModel =
-    getAPIProvider() === 'bedrock' &&
-    options.model.includes('application-inference-profile')
-      ? ((await getInferenceProfileBackingModel(options.model)) ??
-        options.model)
-      : options.model
+    options.model
 
   queryCheckpoint('query_tool_schema_build_start')
   const isAgenticQuery =
@@ -1234,15 +1012,6 @@ async function* queryModel(
     options.querySource === 'sdk' ||
     options.querySource === 'hook_agent' ||
     options.querySource === 'verification_agent'
-  const betas = getMergedBetas(options.model, { isAgenticQuery })
-
-  // Always send the advisor beta header when advisor is enabled, so
-  // non-agentic queries (compact, side_question, extract_memories, etc.)
-  // can parse advisor server_tool_use blocks already in the conversation history.
-  if (isAdvisorEnabled()) {
-    betas.push(ADVISOR_BETA_HEADER)
-  }
-
   let advisorModel: string | undefined
   if (isAgenticQuery && isAdvisorEnabled()) {
     let advisorOption = options.advisorModel
@@ -1337,30 +1106,17 @@ async function* queryModel(
     )
   }
 
-  // Add tool search beta header if enabled - required for defer_loading to be accepted
-  // Header differs by provider: 1P/Foundry use advanced-tool-use, Vertex/Bedrock use tool-search-tool
-  // For Bedrock, this header must go in extraBodyParams, not the betas array
-  const toolSearchHeader = useToolSearch ? getToolSearchBetaHeader() : null
-  if (toolSearchHeader && getAPIProvider() !== 'bedrock') {
-    if (!betas.includes(toolSearchHeader)) {
-      betas.push(toolSearchHeader)
-    }
-  }
-
   // Determine if cached microcompact is enabled for this model.
   // Computed once here (in async context) and captured by paramsFromContext.
   // The beta header is also captured here to avoid a top-level import of the
   // internal-only CACHE_EDITING_BETA_HEADER constant.
   let cachedMCEnabled = false
-  let cacheEditingBetaHeader = ''
   if (feature('CACHED_MICROCOMPACT')) {
     const {
       isCachedMicrocompactEnabled,
       isModelSupportedForCacheEditing,
       getCachedMCConfig,
     } = await import('../compact/cachedMicrocompact.js')
-    const betas = await import('src/constants/betas.js')
-    cacheEditingBetaHeader = betas.CACHE_EDITING_BETA_HEADER
     const featureEnabled = isCachedMicrocompactEnabled()
     const modelSupported = isModelSupportedForCacheEditing(options.model)
     cachedMCEnabled = featureEnabled && modelSupported
@@ -1370,29 +1126,15 @@ async function* queryModel(
     )
   }
 
-  const useGlobalCacheFeature = shouldUseGlobalCacheScope()
   const willDefer = (t: Tool) =>
     useToolSearch && (deferredToolNames.has(t.name) || shouldDeferLspTool(t))
   // MCP tools are per-user → dynamic tool section → can't globally cache.
   // Only gate when an MCP tool will actually render (not defer_loading).
   const needsToolBasedCacheMarker =
-    useGlobalCacheFeature &&
-    filteredTools.some(t => t.isMcp === true && !willDefer(t))
-
-  // Ensure prompt_caching_scope beta header is present when global cache is enabled.
-  if (
-    useGlobalCacheFeature &&
-    !betas.includes(PROMPT_CACHING_SCOPE_BETA_HEADER)
-  ) {
-    betas.push(PROMPT_CACHING_SCOPE_BETA_HEADER)
-  }
+    false
 
   // Determine global cache strategy for logging
-  const globalCacheStrategy: GlobalCacheStrategy = useGlobalCacheFeature
-    ? needsToolBasedCacheMarker
-      ? 'none'
-      : 'system_prompt'
-    : 'none'
+  const globalCacheStrategy: GlobalCacheStrategy = 'none'
 
   // Build tool schemas, adding defer_loading for MCP tools when tool search is enabled
   // Note: We pass the full `tools` list (not filteredTools) to toolToAPISchema so that
@@ -1405,6 +1147,7 @@ async function* queryModel(
         tools,
         agents: options.agents,
         allowedAgentTypes: options.allowedAgentTypes,
+        replPrimitiveToolNames: options.replPrimitiveToolNames,
         model: options.model,
         deferLoading: willDefer(tool),
       }),
@@ -1422,32 +1165,6 @@ async function* queryModel(
 
   queryCheckpoint('query_tool_schema_build_end')
 
-  // Compress old tool outputs for Anthropic-native transports, but only when
-  // prompt caching is inactive. Rewriting old messages as they cross tier
-  // boundaries diverges the request prefix on every call, which breaks the
-  // prompt cache and costs more than the compression saves — cached native
-  // sessions rely on microCompact (cache-aware) instead. Shim-routed traffic
-  // (OpenAI-compatible env providers, per-agent providerOverride, Codex)
-  // compresses at its own layer, where the local fast-path opt-out applies.
-  // compressToolHistory is generic over AnyMessage — cast to satisfy the type
-  // checker since OpenClaude's Message union is a superset of what the
-  // function actually inspects.
-  const compressNativeToolHistory = shouldCompressNativeToolHistory({
-    apiProvider: getAPIProvider(),
-    isFirstPartyBaseUrl: isFirstPartyAnthropicBaseUrl(),
-    isGithubNativeAnthropic: isGithubNativeAnthropicMode(options.model),
-    hasProviderOverride: Boolean(options.providerOverride),
-    promptCachingEnabled: getPromptCachingEnabled(options.model),
-  })
-  if (compressNativeToolHistory) {
-    const { compressToolHistory } = await import('./compressToolHistory.js')
-    messages = compressToolHistory(
-      messages as unknown as Parameters<typeof compressToolHistory>[0],
-      options.model,
-      { effectiveContextWindowSize: getContextWindowForModel(options.model, getSdkBetas()) },
-    ) as typeof messages
-  }
-
   // Normalize messages before building system prompt (needed for fingerprinting)
   // Instrumentation: Track message count before normalization
   logEvent('tengu_api_before_normalize', {
@@ -1460,26 +1177,6 @@ async function* queryModel(
     options.messageNormalizationTools ?? filteredTools,
   )
   queryCheckpoint('query_message_normalization_end')
-
-  // Apply hybrid context strategy for optimal cache/fresh balance
-  if (feature('HYBRID_CONTEXT_STRATEGY')) {
-    const { applyHybridStrategy } = await import('../../utils/hybridContextStrategy.js')
-    // Cap at 200k to avoid edge case with very large context windows
-    const strategyResult = applyHybridStrategy(messagesForAPI, {
-      cacheWeight: 0.4,
-      freshWeight: 0.6,
-      maxTotalTokens: Math.max(
-        0,
-        Math.min(
-          getContextWindowForModel(options.model, getSdkBetas()) - COMPACT_MAX_OUTPUT_TOKENS,
-          200000,
-        ),
-      ),
-    })
-    // applyHybridStrategy is typed over the full Message union but only ever
-    // receives (and returns) the user/assistant subset passed in here.
-    messagesForAPI = strategyResult.selectedMessages as typeof messagesForAPI
-  }
 
   // Model-specific post-processing: strip tool-search-specific fields if the
   // selected model doesn't support tool search.
@@ -1521,10 +1218,7 @@ async function* queryModel(
     provider: getAPIProvider(),
   })
 
-  // Strip advisor blocks — the API rejects them without the beta header.
-  if (!betas.includes(ADVISOR_BETA_HEADER)) {
-    messagesForAPI = stripAdvisorBlocks(messagesForAPI)
-  }
+  messagesForAPI = stripAdvisorBlocks(messagesForAPI)
 
   // Strip excess media items before making the API call.
   // The API rejects requests with >100 media items but returns a confusing error.
@@ -1565,32 +1259,17 @@ async function* queryModel(
     }
   }
 
-  // Chrome tool-search instructions: when the delta attachment is enabled,
-  // these are carried as a client-side block in mcp_instructions_delta
-  // (attachments.ts) instead of here. This per-request sys-prompt append
-  // busts the prompt cache when chrome connects late.
-  const hasChromeTools = filteredTools.some(t =>
-    isToolFromMcpServer(t.name, CLAUDE_IN_CHROME_MCP_SERVER_NAME),
-  )
-  const injectChromeHere =
-    useToolSearch && hasChromeTools && !isMcpInstructionsDeltaEnabled()
 
-  const attributionEnabled = isAttributionHeaderEnabled()
 
   // Build the stable prompt here, but delay attribution and request blocks
   // until client creation has normalized the effective provider route.
   systemPrompt = asSystemPrompt(
     [
-      getCLISyspromptPrefix({
-        isNonInteractive: options.isNonInteractiveSession,
-        hasAppendSystemPrompt: options.hasAppendSystemPrompt,
-      }),
+      getCLISyspromptPrefix(),
       ...systemPrompt,
       ...(advisorModel ? [ADVISOR_TOOL_INSTRUCTIONS] : []),
-      ...(injectChromeHere ? [CHROME_TOOL_SEARCH_INSTRUCTIONS] : []),
     ].filter(Boolean),
   )
-  const useBetas = betas.length > 0
 
   const extraToolSchemas = [...(options.extraToolSchemas ?? [])]
   if (advisorModel) {
@@ -1606,50 +1285,10 @@ async function* queryModel(
   const allTools = [...toolSchemas, ...extraToolSchemas]
 
   const isFastMode =
-    isFastModeEnabled() &&
-    isFastModeAvailable() &&
-    !isFastModeCooldown() &&
-    isFastModeSupportedByModel(options.model) &&
-    !!options.fastMode
-
-  // Sticky-on latches for dynamic beta headers. Each header, once first
-  // sent, keeps being sent for the rest of the session so mid-session
-  // toggles don't change the server-side cache key and bust ~50-70K tokens.
-  // Latches are cleared on /clear and /compact via clearBetaHeaderLatches().
-  // Per-call gates (isAgenticQuery, querySource===repl_main_thread) stay
-  // per-call so non-agentic queries keep their own stable header set.
-
-  let afkHeaderLatched = getAfkModeHeaderLatched() === true
-  if (feature('TRANSCRIPT_CLASSIFIER')) {
-    if (
-      !afkHeaderLatched &&
-      isAgenticQuery &&
-      shouldIncludeFirstPartyOnlyBetas() &&
-      (autoModeStateModule?.isAutoModeActive() ?? false)
-    ) {
-      afkHeaderLatched = true
-      setAfkModeHeaderLatched(true)
-    }
-  }
-
-  let fastModeHeaderLatched = getFastModeHeaderLatched() === true
-  if (!fastModeHeaderLatched && isFastMode) {
-    fastModeHeaderLatched = true
-    setFastModeHeaderLatched(true)
-  }
+    false
 
   let cacheEditingHeaderLatched = getCacheEditingHeaderLatched() === true
   if (feature('CACHED_MICROCOMPACT')) {
-    if (
-      !cacheEditingHeaderLatched &&
-      cachedMCEnabled &&
-      getAPIProvider() === 'firstParty' &&
-      isFirstPartyAnthropicBaseUrl() &&
-      options.querySource === 'repl_main_thread'
-    ) {
-      cacheEditingHeaderLatched = true
-      setCacheEditingHeaderLatched(true)
-    }
   }
 
   // Only latch from agentic queries so a classifier call doesn't flip the
@@ -1665,10 +1304,6 @@ async function* queryModel(
       setThinkingClearLatched(true)
     }
   }
-
-  // Latch Sonnet 1M experiment at query start so mid-retry GB refreshes
-  // don't flip the beta header and bust the cache key.
-  const sonnet1mExpLatched = getSonnet1mExpTreatmentEnabled(options.model)
 
   const effort = resolveAppliedEffort(options.model, options.effortValue)
 
@@ -1716,30 +1351,11 @@ async function* queryModel(
   const consumedCacheEdits = cachedMCEnabled ? consumePendingCacheEdits() : null
   const consumedPinnedEdits = cachedMCEnabled ? getPinnedCacheEdits() : []
 
-  // Capture the betas sent in the last API request, including the ones that
-  // were dynamically added, so we can log and send it to telemetry.
-  let lastRequestBetas: string[] | undefined
   let apiPrefixLogged = false
   let promptStateRecorded = false
 
   const paramsFromContext = (retryContext: RetryContext) => {
-    const betasParams = [...betas]
-
-    // Append 1M beta from the latched experiment state (computed once before
-    // the closure to avoid mid-retry GB flips changing the cache key).
-    if (!betasParams.includes(CONTEXT_1M_BETA_HEADER) && sonnet1mExpLatched) {
-      betasParams.push(CONTEXT_1M_BETA_HEADER)
-    }
-
-    // For Bedrock, include both model-based betas and dynamically-added tool search header
-    const bedrockBetas =
-      getAPIProvider() === 'bedrock'
-        ? [
-            ...getBedrockExtraBodyParamsBetas(retryContext.model),
-            ...(toolSearchHeader ? [toolSearchHeader] : []),
-          ]
-        : []
-    const extraBodyParams = getExtraBodyParams(bedrockBetas)
+    const extraBodyParams = getExtraBodyParams([])
 
     const outputConfig: BetaOutputConfig = {
       ...((extraBodyParams.output_config as BetaOutputConfig) ?? {}),
@@ -1749,27 +1365,13 @@ async function* queryModel(
       effort,
       outputConfig,
       extraBodyParams,
-      betasParams,
       options.model,
-    )
-
-    configureTaskBudgetParams(
-      options.taskBudget,
-      outputConfig as BetaOutputConfig & { task_budget?: TaskBudgetParam },
-      betasParams,
     )
 
     // Merge outputFormat into extraBodyParams.output_config alongside effort
     // Requires structured-outputs beta header per SDK (see parse() in messages.mjs)
     if (options.outputFormat && !('format' in outputConfig)) {
       outputConfig.format = options.outputFormat as BetaJSONOutputFormat
-      // Add beta header if not already present and provider supports it
-      if (
-        modelSupportsStructuredOutputs(options.model) &&
-        !betasParams.includes(STRUCTURED_OUTPUTS_BETA_HEADER)
-      ) {
-        betasParams.push(STRUCTURED_OUTPUTS_BETA_HEADER)
-      }
     }
 
     // Retry context gets preference because it tries to course correct if we exceed the context window limit
@@ -1785,10 +1387,7 @@ async function* queryModel(
     // without notifying the model launch DRI and research. This is a sensitive
     // setting that can greatly affect model quality and bashing.
     if (hasThinking) {
-      if (
-        !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING) &&
-        modelSupportsAdaptiveThinking(retryContext.model)
-      ) {
+      if (useAdaptiveThinkingForModel(retryContext.model)) {
         // For models that support adaptive thinking, always use adaptive
         // thinking without a budget.
         thinking = {
@@ -1815,27 +1414,14 @@ async function* queryModel(
     // Get API context management strategies if enabled
     const contextManagement = getAPIContextManagement({
       hasThinking,
-      isRedactThinkingActive: betasParams.includes(REDACT_THINKING_BETA_HEADER),
+      isRedactThinkingActive: false,
       clearAllThinking: thinkingClearLatched,
     })
 
     const enablePromptCaching =
       options.enablePromptCaching ?? getPromptCachingEnabled(retryContext.model)
-    const attributionPolicy = resolveCurrentAnthropicAttributionPolicy({
-      attributionEnabled,
-      providerOverride: options.providerOverride,
-    })
-    const requestSystemPrompt = asSystemPrompt(
-      applyAnthropicAttributionPolicy(
-        [
-          getAttributionHeader(fingerprint, attributionPolicy),
-          ...systemPrompt,
-        ].filter(Boolean),
-        attributionPolicy,
-      ),
-    )
     const system = buildSystemPromptBlocks(
-      requestSystemPrompt,
+      systemPrompt,
       enablePromptCaching,
       {
         skipGlobalCacheForSystemPrompt: needsToolBasedCacheMarker,
@@ -1844,7 +1430,7 @@ async function* queryModel(
     )
     if (!apiPrefixLogged) {
       apiPrefixLogged = true
-      logAPIPrefix(requestSystemPrompt)
+      logAPIPrefix(systemPrompt)
     }
     if (feature('PROMPT_CACHE_BREAK_DETECTION') && !promptStateRecorded) {
       promptStateRecorded = true
@@ -1859,75 +1445,29 @@ async function* queryModel(
         querySource: options.querySource,
         model: options.model,
         agentId: options.agentId,
-        fastMode: fastModeHeaderLatched,
         globalCacheStrategy,
-        betas,
-        autoModeActive: afkHeaderLatched,
-        isUsingOverage: currentLimits.isUsingOverage ?? false,
         cachedMCEnabled: cacheEditingHeaderLatched,
         effortValue: effort,
         extraBodyParams: getExtraBodyParams(),
       })
     }
 
-    // Fast mode: header is latched session-stable (cache-safe), but
-    // `speed='fast'` stays dynamic so cooldown still suppresses the actual
-    // fast-mode request without changing the cache key.
-    let speed: BetaMessageStreamParams['speed']
-    const isFastModeForRetry =
-      isFastModeEnabled() &&
-      isFastModeAvailable() &&
-      !isFastModeCooldown() &&
-      isFastModeSupportedByModel(options.model) &&
-      !!retryContext.fastMode
-    if (isFastModeForRetry) {
-      speed = 'fast'
-    }
-    if (fastModeHeaderLatched && !betasParams.includes(FAST_MODE_BETA_HEADER)) {
-      betasParams.push(FAST_MODE_BETA_HEADER)
-    }
-
-    // AFK mode beta: latched once auto mode is first activated. Still gated
-    // by isAgenticQuery per-call so classifiers/compaction don't get it.
-    if (feature('TRANSCRIPT_CLASSIFIER')) {
-      if (
-        afkHeaderLatched &&
-        shouldIncludeFirstPartyOnlyBetas() &&
-        isAgenticQuery &&
-        !betasParams.includes(AFK_MODE_BETA_HEADER)
-      ) {
-        betasParams.push(AFK_MODE_BETA_HEADER)
-      }
-    }
-
     // Cache editing beta: header is latched session-stable; useCachedMC
     // (controls cache_edits body behavior) stays live so edits stop when
     // the feature disables but the header doesn't flip.
     const useCachedMC =
-      cachedMCEnabled &&
-      getAPIProvider() === 'firstParty' &&
-      isFirstPartyAnthropicBaseUrl() &&
-      options.querySource === 'repl_main_thread'
-    if (
-      cacheEditingHeaderLatched &&
-      getAPIProvider() === 'firstParty' &&
-      isFirstPartyAnthropicBaseUrl() &&
-      options.querySource === 'repl_main_thread' &&
-      !betasParams.includes(cacheEditingBetaHeader)
-    ) {
-      betasParams.push(cacheEditingBetaHeader)
-      logForDebugging(
-        'Cache editing beta header enabled for cached microcompact',
-      )
-    }
+      false
 
     // Only send temperature when thinking is disabled — the API requires
     // temperature: 1 when thinking is enabled, which is already the default.
-    const temperature = !hasThinking
-      ? (options.temperatureOverride ?? 1)
-      : undefined
-
-    lastRequestBetas = betasParams
+    // Opus 5, Opus 5.5, Sonnet 5.5, Fable 5.2, and Haiku 5.5 reject the
+    // field entirely, including when thinking is omitted.
+    const temperature =
+      hasThinking ||
+      isSamplingParametersRejected(retryContext.model) ||
+      isSamplingParametersRejected(options.model)
+        ? undefined
+        : (options.temperatureOverride ?? 1)
 
     return {
       model: normalizeModelStringForAPI(providerRequestModel),
@@ -1952,21 +1492,14 @@ async function* queryModel(
       ),
       tools: allTools,
       tool_choice: options.toolChoice,
-      ...(useBetas && { betas: betasParams }),
       metadata: getAPIMetadata(),
       max_tokens: maxOutputTokens,
       thinking,
       ...(temperature !== undefined && { temperature }),
-      ...(contextManagement &&
-        useBetas &&
-        betasParams.includes(CONTEXT_MANAGEMENT_BETA_HEADER) && {
-          context_management: contextManagement,
-        }),
       ...extraBodyParams,
       ...(Object.keys(outputConfig).length > 0 && {
         output_config: outputConfig,
       }),
-      ...(speed !== undefined && { speed }),
     }
   }
 
@@ -1975,30 +1508,20 @@ async function* queryModel(
   let partialMessage: BetaMessage | undefined = undefined
   const contentBlocks: (BetaContentBlock | ConnectorTextBlock)[] = []
   let usage: NonNullableUsage = EMPTY_USAGE
+  // One key per stream attempt, set when the attempt starts: a stream can
+  // report usage in several message_delta events, which the local usage
+  // ledger merges into one.
   let costUSD = 0
   let stopReason: BetaStopReason | null = null
   let didFallBackToNonStreaming = false
   let fallbackMessage: AssistantMessage | undefined
   let maxOutputTokens = 0
   let responseHeaders: globalThis.Headers | undefined = undefined
-  let research: unknown = undefined
   let isFastModeRequest = isFastMode // Keep separate state as it may change if falling back
   let isAdvisorInProgress = false
   let apiQueryLogged = false
 
   try {
-    const apiProvider = getAPIProvider()
-    if (usesAnthropicImageLimits({
-      apiProvider,
-      isFirstPartyBaseUrl: isFirstPartyAnthropicBaseUrl(),
-      isGithubNativeAnthropic: isGithubNativeAnthropicMode(options.model),
-      hasProviderOverride: Boolean(options.providerOverride),
-    })) {
-      messagesForAPI = await prepareImagesForAnthropicRequest(messagesForAPI, {
-        // These partners count document blocks toward the many-image threshold.
-        countDocuments: apiProvider === 'bedrock' || apiProvider === 'vertex',
-      })
-    }
     queryCheckpoint('query_client_creation_start')
     const generator = withRetry<Stream<BetaRawMessageStreamEvent> | null>(
       () =>
@@ -2039,7 +1562,6 @@ async function* queryModel(
           // Capture primitives only: the fire-and-forget permission lookup
           // must not retain the full request-building closure.
           const logMessagesLength = params.messages.length
-          const logBetas = useBetas ? (params.betas ?? []) : []
           const logThinkingType = params.thinking?.type ?? 'disabled'
           const logEffortValue = params.output_config?.effort
           void options.getToolPermissionContext().then(permissionContext => {
@@ -2047,7 +1569,6 @@ async function* queryModel(
               model: options.model,
               messagesLength: logMessagesLength,
               temperature: options.temperatureOverride ?? 1,
-              betas: logBetas,
               permissionMode: permissionContext.mode,
               querySource: options.querySource,
               queryTracking: options.queryTracking,
@@ -2071,9 +1592,7 @@ async function* queryModel(
         // server request ID) can still be correlated with server logs.
         // First-party only — 3P providers don't log it (inc-4029 class).
         clientRequestId =
-          getAPIProvider() === 'firstParty' && isFirstPartyAnthropicBaseUrl()
-            ? randomUUID()
-            : undefined
+          undefined
         const attemptApiCallKey = startActiveApiCall({
           clientRequestId,
           model: options.model,
@@ -2091,9 +1610,6 @@ async function* queryModel(
               { ...params, stream: true },
               {
                 signal,
-                ...(clientRequestId && {
-                  headers: { [CLIENT_REQUEST_ID_HEADER]: clientRequestId },
-                }),
               },
             )
             .withResponse()
@@ -2115,7 +1631,6 @@ async function* queryModel(
         model: options.model,
         fallbackModel: options.fallbackModel,
         thinkingConfig,
-        ...(isFastModeEnabled() ? { fastMode: isFastMode } : false),
         signal,
         querySource: options.querySource,
       },
@@ -2152,11 +1667,11 @@ async function* queryModel(
     // the OpenAI/Codex shims. A silently dropped Anthropic
     // stream now aborts and falls back to a non-streaming retry within
     // STREAM_IDLE_TIMEOUT_MS, instead of hanging until QueryGuard's 5-minute
-    // idle timeout. Opt out with CLAUDE_DISABLE_STREAM_WATCHDOG=1 (or by
-    // explicitly setting CLAUDE_ENABLE_STREAM_WATCHDOG to a falsy value).
+    // idle timeout. Opt out with OPENCLAUDE_DISABLE_STREAM_WATCHDOG=1 (or by
+    // explicitly setting OPENCLAUDE_ENABLE_STREAM_WATCHDOG to a falsy value).
     const streamWatchdogEnabled =
-      !isEnvTruthy(process.env.CLAUDE_DISABLE_STREAM_WATCHDOG) &&
-      !isEnvDefinedFalsy(process.env.CLAUDE_ENABLE_STREAM_WATCHDOG)
+      !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_STREAM_WATCHDOG) &&
+      !isEnvDefinedFalsy(process.env.OPENCLAUDE_ENABLE_STREAM_WATCHDOG)
     const STREAM_IDLE_TIMEOUT_MS = getStreamIdleTimeoutMs()
     const STREAM_IDLE_WARNING_MS = STREAM_IDLE_TIMEOUT_MS / 2
     let streamIdleAborted = false
@@ -2409,15 +1924,6 @@ async function* queryModel(
             partialMessage = part.message
             ttftMs = Date.now() - start
             usage = updateUsage(usage, part.message?.usage)
-            // Capture research from message_start if available (internal only).
-            // Always overwrite with the latest value.
-            if (
-              process.env.USER_TYPE === 'ant' &&
-              'research' in (part.message as unknown as Record<string, unknown>)
-            ) {
-              research = (part.message as unknown as Record<string, unknown>)
-                .research
-            }
             break
           }
           case 'content_block_start':
@@ -2491,24 +1997,7 @@ async function* queryModel(
               })
               throw new RangeError('Content block not found')
             }
-            if (
-              feature('CONNECTOR_TEXT') &&
-              delta.type === 'connector_text_delta'
-            ) {
-              if (contentBlock.type !== 'connector_text') {
-                logEvent('tengu_streaming_error', {
-                  error_type:
-                    'content_block_type_mismatch_connector_text' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                  expected_type:
-                    'connector_text' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                  actual_type:
-                    contentBlock.type as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                })
-                throw new Error('Content block is not a connector_text block')
-              }
-              contentBlock.connector_text += delta.connector_text
-            } else {
-              switch (delta.type) {
+            switch (delta.type) {
                 case 'citations_delta':
                   // TODO: handle citations
                   break
@@ -2553,13 +2042,6 @@ async function* queryModel(
                   contentBlock.text += delta.text
                   break
                 case 'signature_delta':
-                  if (
-                    feature('CONNECTOR_TEXT') &&
-                    contentBlock.type === 'connector_text'
-                  ) {
-                    contentBlock.signature = delta.signature
-                    break
-                  }
                   if (contentBlock.type !== 'thinking') {
                     logEvent('tengu_streaming_error', {
                       error_type:
@@ -2588,12 +2070,6 @@ async function* queryModel(
                   contentBlock.thinking += delta.thinking
                   break
               }
-            }
-            // Capture research from content_block_delta if available (internal only).
-            // Always overwrite with the latest value.
-            if (process.env.USER_TYPE === 'ant' && 'research' in part) {
-              research = (part as { research: unknown }).research
-            }
             break
           }
           case 'content_block_stop': {
@@ -2630,8 +2106,6 @@ async function* queryModel(
               type: 'assistant',
               uuid: randomUUID(),
               timestamp: new Date().toISOString(),
-              ...(process.env.USER_TYPE === 'ant' &&
-                research !== undefined && { research }),
               ...(advisorModel && { advisorModel }),
             }
             newMessages.push(m)
@@ -2640,19 +2114,6 @@ async function* queryModel(
           }
           case 'message_delta': {
             usage = updateUsage(usage, part.usage)
-            // Capture research from message_delta if available (internal only).
-            // Always overwrite with the latest value. Also write back to
-            // already-yielded messages since message_delta arrives after
-            // content_block_stop.
-            if (
-              process.env.USER_TYPE === 'ant' &&
-              'research' in (part as unknown as Record<string, unknown>)
-            ) {
-              research = (part as unknown as Record<string, unknown>).research
-              for (const msg of newMessages) {
-                msg.research = research
-              }
-            }
 
             // Write final usage and stop_reason back to the last yielded
             // message. Messages are created at content_block_stop from
@@ -2696,11 +2157,11 @@ async function* queryModel(
                 max_tokens: maxOutputTokens,
               })
               const is3pProvider = shouldUseIntegrationRuntimeLimits()
-              const providerNoun = is3pProvider ? "Model's" : "OpenClaude's"
+              const providerNoun = is3pProvider ? "Model's" : "HuberClaude's"
               yield createAssistantAPIErrorMessage({
                 content: `${API_ERROR_MESSAGE_PREFIX}: ${providerNoun} response exceeded the ${
                   maxOutputTokens
-                } output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.`,
+                } output token maximum. To configure this behavior, set the OPENCLAUDE_MAX_OUTPUT_TOKENS environment variable.`,
                 apiError: 'max_output_tokens',
                 error: 'max_output_tokens',
               })
@@ -2832,7 +2293,6 @@ async function* queryModel(
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       const resp = streamResponse as unknown as Response | undefined
       if (resp) {
-        extractQuotaStatusFromHeaders(resp.headers)
         // Store headers for gateway detection
         responseHeaders = resp.headers
       }
@@ -2933,7 +2393,7 @@ async function* queryModel(
       // starts a tool, then the non-streaming retry produces the same tool_use
       // and runs it again. See inc-4258.
       const disableFallback =
-        isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK) ||
+        isEnvTruthy(process.env.OPENCLAUDE_DISABLE_NONSTREAMING_FALLBACK) ||
         getFeatureValue_CACHED_MAY_BE_STALE(
           'tengu_disable_streaming_to_non_streaming_fallback',
           false,
@@ -3034,7 +2494,6 @@ async function* queryModel(
             model: providerRequestModel,
             fallbackModel: options.fallbackModel,
             thinkingConfig,
-            ...(isFastModeEnabled() && { fastMode: isFastMode }),
             signal,
             initialConsecutive529Errors: is529Error(streamingError) ? 1 : 0,
             querySource: options.querySource,
@@ -3068,10 +2527,6 @@ async function* queryModel(
           type: 'assistant',
           uuid: randomUUID(),
           timestamp: new Date().toISOString(),
-          ...(process.env.USER_TYPE === 'ant' &&
-            research !== undefined && {
-              research,
-            }),
           ...(advisorModel && {
             advisorModel,
           }),
@@ -3192,7 +2647,6 @@ async function* queryModel(
             model: providerRequestModel,
             fallbackModel: options.fallbackModel,
             thinkingConfig,
-            ...(isFastModeEnabled() && { fastMode: isFastMode }),
             signal,
             querySource: options.querySource,
           },
@@ -3225,8 +2679,6 @@ async function* queryModel(
           type: 'assistant',
           uuid: randomUUID(),
           timestamp: new Date().toISOString(),
-          ...(process.env.USER_TYPE === 'ant' &&
-            research !== undefined && { research }),
           ...(advisorModel && { advisorModel }),
         }
         newMessages.push(m)
@@ -3267,10 +2719,6 @@ async function* queryModel(
         if (fallbackError instanceof CannotRetryError) {
           error = fallbackError.originalError
           errorModel = fallbackError.retryContext.model
-        }
-
-        if (error instanceof APIError) {
-          extractQuotaStatusFromError(error)
         }
 
         const requestId =
@@ -3320,11 +2768,6 @@ async function* queryModel(
       if (errorFromRetry instanceof CannotRetryError) {
         error = errorFromRetry.originalError
         errorModel = errorFromRetry.retryContext.model
-      }
-
-      // Extract quota status from error headers if it's a rate limit error
-      if (error instanceof APIError) {
-        extractQuotaStatusFromError(error)
       }
 
       // Extract requestId from stream, error header, or error body
@@ -3443,7 +2886,6 @@ async function* queryModel(
       attemptStartTimes,
       fastMode: isFastModeRequest,
       previousRequestId,
-      betas: lastRequestBetas,
     })
   })
 
@@ -3508,6 +2950,9 @@ export function updateUsage(
         ? partUsage.cache_read_input_tokens
         : usage.cache_read_input_tokens,
     output_tokens: partUsage.output_tokens ?? usage.output_tokens,
+    output_tokens_details:
+      partUsage.output_tokens_details ?? usage.output_tokens_details,
+    fallback_credit: partUsage.fallback_credit ?? usage.fallback_credit,
     server_tool_use: {
       web_search_requests:
         partUsage.server_tool_use?.web_search_requests ??
@@ -3566,6 +3011,11 @@ export function accumulateUsage(
     cache_read_input_tokens:
       totalUsage.cache_read_input_tokens + messageUsage.cache_read_input_tokens,
     output_tokens: totalUsage.output_tokens + messageUsage.output_tokens,
+    output_tokens_details: {
+      thinking_tokens:
+        totalUsage.output_tokens_details.thinking_tokens +
+        messageUsage.output_tokens_details.thinking_tokens,
+    },
     server_tool_use: {
       web_search_requests:
         totalUsage.server_tool_use.web_search_requests +
@@ -3575,6 +3025,7 @@ export function accumulateUsage(
         messageUsage.server_tool_use.web_fetch_requests,
     },
     service_tier: messageUsage.service_tier, // Use the most recent service tier
+    fallback_credit: messageUsage.fallback_credit, // Use the most recent outcome
     cache_creation: {
       ephemeral_1h_input_tokens:
         totalUsage.cache_creation.ephemeral_1h_input_tokens +
@@ -3857,7 +3308,7 @@ export async function queryHaiku({
 type QueryWithModelOptions = Omit<Options, 'getToolPermissionContext'>
 
 /**
- * Query a specific model through the Claude Code infrastructure.
+ * Query a specific model through the HuberClaude infrastructure.
  * This goes through the full query pipeline including proper authentication,
  * betas, and headers - unlike direct API calls.
  */
@@ -3968,14 +3419,14 @@ export function getMaxOutputTokensForModel(model: string): number {
   // Requests hitting the cap get one clean retry at 64k (query.ts
   // max_output_tokens_escalate). Math.min keeps models with lower native
   // defaults (e.g. claude-3-opus at 4k) at their native value. Applied
-  // before the env-var override so CLAUDE_CODE_MAX_OUTPUT_TOKENS still wins.
+  // before the env-var override so OPENCLAUDE_MAX_OUTPUT_TOKENS still wins.
   const defaultTokens = isMaxTokensCapEnabled()
     ? Math.min(maxOutputTokens.default, CAPPED_DEFAULT_MAX_TOKENS)
     : maxOutputTokens.default
 
   const result = validateBoundedIntEnvVar(
-    'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
-    process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,
+    'OPENCLAUDE_MAX_OUTPUT_TOKENS',
+    process.env.OPENCLAUDE_MAX_OUTPUT_TOKENS,
     defaultTokens,
     maxOutputTokens.upperLimit,
   )

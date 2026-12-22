@@ -81,50 +81,19 @@ describe('ordenarPorCapacidade', () => {
 })
 
 describe('filtrarGratis', () => {
-  test('mantém modelos na lista freeModels do provedor', () => {
-    const modelos = [
-      { id: 'glm-4.5-flash', promptPrice: 1, completionPrice: 1 },
-      { id: 'glm-4.5', promptPrice: 1, completionPrice: 1 },
-      { id: 'pago', promptPrice: 1, completionPrice: 1 },
-    ]
-    expect(filtrarGratis(modelos, ['glm-4.5-flash', 'glm-4.5'])).toEqual([
-      'glm-4.5-flash',
-      'glm-4.5',
-    ])
-  })
-
-  test('mantém modelos com preço 0/0 mesmo sem freeModels', () => {
+  test('mantém modelos com preço 0/0', () => {
     const modelos = [
       { id: 'gratis-por-preco', promptPrice: 0, completionPrice: 0 },
       { id: 'quase-gratis', promptPrice: 0, completionPrice: 1 },
       { id: 'pago', promptPrice: 1, completionPrice: 1 },
     ]
-    expect(filtrarGratis(modelos, [])).toEqual(['gratis-por-preco'])
+    expect(filtrarGratis(modelos)).toEqual(['gratis-por-preco'])
   })
 
   test('retorna vazio para lista vazia', () => {
-    expect(filtrarGratis([], [])).toEqual([])
+    expect(filtrarGratis([])).toEqual([])
   })
 
-  test('inclui freeModels que o /models omite (Z.ai)', () => {
-    const modelos = [{ id: 'glm-4.5', promptPrice: null, completionPrice: null }]
-    expect(filtrarGratis(modelos, ['glm-4.5-flash', 'glm-4.7-flash'])).toEqual([
-      'glm-4.5-flash',
-      'glm-4.7-flash',
-    ])
-  })
-
-  test('todosGratis aceita modelos sem preço (ModelScope)', () => {
-    const modelos = [
-      { id: 'Qwen/Qwen3-Coder', promptPrice: null, completionPrice: null },
-      { id: 'deepseek-ai/DeepSeek-V3', promptPrice: null, completionPrice: null },
-    ]
-    expect(filtrarGratis(modelos, undefined, true)).toEqual([
-      'Qwen/Qwen3-Coder',
-      'deepseek-ai/DeepSeek-V3',
-    ])
-    expect(filtrarGratis(modelos, undefined)).toEqual([])
-  })
 })
 
 describe('fetchProviderModels', () => {
@@ -143,9 +112,9 @@ describe('fetchProviderModels', () => {
       }),
     )
 
-    const provider = { baseUrl: 'https://api.example.com', id: 'openrouter' }
+    const provider = 'https://api.example.com'
     const modelos = await fetchProviderModels(
-      provider as Parameters<typeof fetchProviderModels>[0],
+      provider,
       'minha-chave',
     )
     expect(modelos).toEqual([
@@ -156,9 +125,9 @@ describe('fetchProviderModels', () => {
   test('retorna vazio quando o endpoint responde erro', async () => {
     globalThis.fetch = asMockFetch(mock(async () => errorResponse(500)))
 
-    const provider = { baseUrl: 'https://api.example.com', id: 'openrouter' }
+    const provider = 'https://api.example.com'
     const modelos = await fetchProviderModels(
-      provider as Parameters<typeof fetchProviderModels>[0],
+      provider,
       'chave',
     )
     expect(modelos).toEqual([])
@@ -169,9 +138,9 @@ describe('fetchProviderModels', () => {
       mock(async () => new Response('não é json', { status: 200 })),
     )
 
-    const provider = { baseUrl: 'https://api.example.com', id: 'openrouter' }
+    const provider = 'https://api.example.com'
     const modelos = await fetchProviderModels(
-      provider as Parameters<typeof fetchProviderModels>[0],
+      provider,
       'chave',
     )
     expect(modelos).toEqual([])
@@ -193,9 +162,9 @@ describe('testarModelo', () => {
       }),
     )
 
-    const provider = { baseUrl: 'https://api.example.com', id: 'openrouter' }
+    const provider = 'https://api.example.com'
     const ativo = await testarModelo(
-      provider as Parameters<typeof testarModelo>[0],
+      provider,
       'chave',
       'modelo-a',
     )
@@ -205,9 +174,9 @@ describe('testarModelo', () => {
   test('retorna false quando o endpoint responde erro', async () => {
     globalThis.fetch = asMockFetch(mock(async () => errorResponse(401)))
 
-    const provider = { baseUrl: 'https://api.example.com', id: 'openrouter' }
+    const provider = 'https://api.example.com'
     const ativo = await testarModelo(
-      provider as Parameters<typeof testarModelo>[0],
+      provider,
       'chave',
       'modelo-a',
     )
@@ -219,9 +188,9 @@ describe('testarModelo', () => {
       throw new TypeError('falha de rede')
     }))
 
-    const provider = { baseUrl: 'https://api.example.com', id: 'openrouter' }
+    const provider = 'https://api.example.com'
     const ativo = await testarModelo(
-      provider as Parameters<typeof testarModelo>[0],
+      provider,
       'chave',
       'modelo-a',
     )

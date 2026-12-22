@@ -112,7 +112,7 @@ export async function* openaiStreamToAnthropic(
   headersWithRequestUrl?: (headers: Headers, requestUrl?: string) => Headers,
 ): AsyncGenerator<AnthropicStreamEvent> {
   yield* stripMarkerEchoesFromStream(
-    convertOpenAIStream(response, model, signal, false, requestUrl, {
+    convertOpenAIStream(response, model, signal, requestUrl, {
       convertNonStreamingResponseToAnthropicMessage: (data, streamModel) =>
         convertNonStreamingResponseToAnthropicMessage(
           data as NonStreamingOpenAIResponse,

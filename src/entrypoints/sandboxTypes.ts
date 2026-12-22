@@ -1,5 +1,5 @@
 /**
- * Sandbox types for the Claude Code Agent SDK
+ * Sandbox types for the HuberClaude Agent SDK
  *
  * This file is the single source of truth for sandbox configuration types.
  * Both the SDK and the settings validation import from here.
@@ -90,7 +90,7 @@ export const SandboxFilesystemConfigSchema = lazySchema(() =>
  */
 export const SandboxSettingsSchema = lazySchema(() =>
   z
-    .object({
+    .looseObject({
       enabled: z.boolean().optional(),
       failIfUnavailable: z
         .boolean()
@@ -101,7 +101,7 @@ export const SandboxSettingsSchema = lazySchema(() =>
             'When false (default), a warning is shown and commands run unsandboxed. ' +
             'Intended for managed-settings deployments that require sandboxing as a hard gate.',
         ),
-      // Note: enabledPlatforms is an undocumented setting read via .passthrough()
+      // Note: enabledPlatforms is an undocumented setting read via z.looseObject()
       // It restricts sandboxing to specific platforms (e.g., ["macos"]).
       //
       // Added to unblock NVIDIA enterprise rollout: they want to enable
@@ -139,8 +139,7 @@ export const SandboxSettingsSchema = lazySchema(() =>
         })
         .optional()
         .describe('Custom ripgrep configuration for bundled ripgrep support'),
-    })
-    .passthrough(),
+    }),
 )
 
 // Inferred types from schemas

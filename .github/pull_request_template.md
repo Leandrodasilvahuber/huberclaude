@@ -1,22 +1,8 @@
-## Summary
+## Resumo
 
-- what changed
-- why it changed
+- o que mudou e por quê
 
-## Impact
+## Testes
 
-- user-facing impact:
-- developer/maintainer impact:
-
-## Testing
-
-- [ ] I ran the required [local preflight](https://github.com/Gitlawb/openclaude/blob/main/CONTRIBUTING.md#validation).
-- exact commands and results:
-- focused tests:
-- documented skipped checks, platform limitations, or verified pre-existing failures:
-
-## Notes
-
-- provider/model path tested:
-- screenshots attached (if UI changed):
-- follow-up work or known limitations:
+- comandos rodados e resultado:
+- modelo do OpenRouter testado, se mudou a API:

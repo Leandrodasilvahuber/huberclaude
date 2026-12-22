@@ -1,11 +1,6 @@
 import { execa } from 'execa'
 import memoize from 'lodash-es/memoize.js'
 import { getSessionId } from '../bootstrap/state.js'
-import {
-  getOauthAccountInfo,
-  getRateLimitTier,
-  getSubscriptionType,
-} from './auth.js'
 import { getGlobalConfig, getOrCreateUserID } from './config.js'
 import { getCwd } from './cwd.js'
 import { type env, getHostPlatformForAnalytics } from './env.js'
@@ -37,12 +32,7 @@ export type CoreUserData = {
   email?: string
   appVersion: string
   platform: typeof env.platform
-  organizationUuid?: string
-  accountUuid?: string
   userType?: string
-  subscriptionType?: string
-  rateLimitTier?: string
-  firstTokenTime?: number
   githubActionsMetadata?: GitHubActionsMetadata
 }
 
@@ -80,39 +70,13 @@ export const getCoreUserData = memoize(
     const deviceId = getOrCreateUserID()
     const config = getGlobalConfig()
 
-    let subscriptionType: string | undefined
-    let rateLimitTier: string | undefined
-    let firstTokenTime: number | undefined
-    if (includeAnalyticsMetadata) {
-      subscriptionType = getSubscriptionType() ?? undefined
-      rateLimitTier = getRateLimitTier() ?? undefined
-      if (subscriptionType && config.claudeCodeFirstTokenDate) {
-        const configFirstTokenTime = new Date(
-          config.claudeCodeFirstTokenDate,
-        ).getTime()
-        if (!isNaN(configFirstTokenTime)) {
-          firstTokenTime = configFirstTokenTime
-        }
-      }
-    }
-
-    // Only include OAuth account data when actively using OAuth authentication
-    const oauthAccount = getOauthAccountInfo()
-    const organizationUuid = oauthAccount?.organizationUuid
-    const accountUuid = oauthAccount?.accountUuid
-
     return {
       deviceId,
       sessionId: getSessionId(),
       email: getEmail(),
       appVersion: MACRO.VERSION,
       platform: getHostPlatformForAnalytics(),
-      organizationUuid,
-      accountUuid,
       userType: process.env.USER_TYPE,
-      subscriptionType,
-      rateLimitTier,
-      firstTokenTime,
       ...(isEnvTruthy(process.env.GITHUB_ACTIONS) && {
         githubActionsMetadata: {
           actor: process.env.GITHUB_ACTOR,
@@ -140,23 +104,11 @@ function getEmail(): string | undefined {
     return cachedEmail
   }
 
-  // Only include OAuth email when actively using OAuth authentication
-  const oauthAccount = getOauthAccountInfo()
-  if (oauthAccount?.emailAddress) {
-    return oauthAccount.emailAddress
-  }
-
   // If initUser() wasn't called, we return undefined instead of blocking
   return undefined
 }
 
 async function getEmailAsync(): Promise<string | undefined> {
-  // Only include OAuth email when actively using OAuth authentication
-  const oauthAccount = getOauthAccountInfo()
-  if (oauthAccount?.emailAddress) {
-    return oauthAccount.emailAddress
-  }
-
   return getGitEmail()
 }
 

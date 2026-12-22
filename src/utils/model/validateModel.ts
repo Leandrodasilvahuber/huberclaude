@@ -1,7 +1,6 @@
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
 import { MODEL_ALIASES } from './aliases.js'
 import { isModelAllowed } from './modelAllowlist.js'
-import { isFirstPartyAnthropicProvider } from './providers.js'
 import { sideQuery } from '../sideQuery.js'
 import {
   NotFoundError,
@@ -9,6 +8,7 @@ import {
   APIConnectionError,
   AuthenticationError,
 } from '@anthropic-ai/sdk'
+import { matchesModelIdAtBoundary } from './modelIdMatch.js'
 import { getModelStrings } from './modelStrings.js'
 
 // Cache valid models to avoid repeated API calls
@@ -41,8 +41,8 @@ export async function validateModel(
     return { valid: true }
   }
 
-  // Check if it matches ANTHROPIC_CUSTOM_MODEL_OPTION (pre-validated by the user)
-  if (normalizedModel === process.env.ANTHROPIC_CUSTOM_MODEL_OPTION) {
+  // Check if it matches TWIGPINE_CUSTOM_MODEL_OPTION (pre-validated by the user)
+  if (normalizedModel === process.env.TWIGPINE_CUSTOM_MODEL_OPTION) {
     return { valid: true }
   }
 
@@ -142,10 +142,43 @@ function handleValidationError(
  * Suggest a fallback model for 3P users when the selected model is unavailable.
  */
 function get3PFallbackSuggestion(model: string): string | undefined {
-  if (isFirstPartyAnthropicProvider()) {
-    return undefined
-  }
   const lowerModel = model.toLowerCase()
+  if (
+    matchesModelIdAtBoundary(lowerModel, 'claude-fable-5-2') ||
+    matchesModelIdAtBoundary(lowerModel, 'claude_fable_5_2')
+  ) {
+    return getModelStrings().opus55
+  }
+  if (
+    matchesModelIdAtBoundary(lowerModel, 'claude-opus-5-5') ||
+    matchesModelIdAtBoundary(lowerModel, 'claude_opus_5_5')
+  ) {
+    return getModelStrings().opus5
+  }
+  if (
+    matchesModelIdAtBoundary(lowerModel, 'claude-opus-5') ||
+    matchesModelIdAtBoundary(lowerModel, 'claude_opus_5')
+  ) {
+    return getModelStrings().opus48
+  }
+  if (
+    matchesModelIdAtBoundary(lowerModel, 'claude-sonnet-5-5') ||
+    matchesModelIdAtBoundary(lowerModel, 'claude_sonnet_5_5')
+  ) {
+    return getModelStrings().sonnet5
+  }
+  if (
+    matchesModelIdAtBoundary(lowerModel, 'claude-sonnet-5') ||
+    matchesModelIdAtBoundary(lowerModel, 'claude_sonnet_5')
+  ) {
+    return getModelStrings().sonnet46
+  }
+  if (
+    matchesModelIdAtBoundary(lowerModel, 'claude-haiku-5-5') ||
+    matchesModelIdAtBoundary(lowerModel, 'claude_haiku_5_5')
+  ) {
+    return getModelStrings().haiku45
+  }
   if (lowerModel.includes('opus-4-8') || lowerModel.includes('opus_4_8')) {
     return getModelStrings().opus47
   }

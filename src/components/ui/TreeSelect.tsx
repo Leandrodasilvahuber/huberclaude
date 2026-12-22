@@ -1,8 +1,7 @@
 import { c as _c } from "react-compiler-runtime";
 import React from 'react';
-import type { KeyboardEvent } from '../../ink/events/keyboard-event.js';
 import { Box } from '../../ink.js';
-import { type OptionWithDescription, Select } from '../CustomSelect/select.js';
+import { Select } from '../CustomSelect/select.js';
 export type TreeNode<T> = {
   id: string | number;
   value: T;
@@ -11,13 +10,6 @@ export type TreeNode<T> = {
   dimDescription?: boolean;
   children?: TreeNode<T>[];
   metadata?: Record<string, unknown>;
-};
-type FlattenedNode<T> = {
-  node: TreeNode<T>;
-  depth: number;
-  isExpanded: boolean;
-  hasChildren: boolean;
-  parentId?: string | number;
 };
 export type TreeSelectProps<T> = {
   /**

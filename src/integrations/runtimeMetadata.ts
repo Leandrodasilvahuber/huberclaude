@@ -24,9 +24,17 @@ import {
   resolveRouteIdFromBaseUrl,
   type RouteDescriptor,
 } from './routeMetadata.js'
-import { parseCustomHeadersEnv } from '../utils/providerCustomHeaders.js'
 import { firstUsableCredential } from '../services/api/credentialPool.js'
-import { ZAI_GLM_OPENAI_SHIM } from './transport/zaiGlmShim.js'
+
+// GLM pede o raciocínio de volta em cada turno e não aceita o campo `store`.
+const GLM_OPENAI_SHIM = {
+  preserveReasoningContent: true,
+  requireReasoningContentOnAssistantMessages: true,
+  reasoningContentFallback: '',
+  thinkingRequestFormat: 'zai-compatible',
+  maxTokensField: 'max_tokens',
+  removeBodyFields: ['store'],
+} as const satisfies Partial<OpenAIShimTransportConfig>
 
 function normalizeModelApiName(
   value: string | undefined,
@@ -35,7 +43,7 @@ function normalizeModelApiName(
   return baseModel ? baseModel.toLowerCase() : null
 }
 
-function getBaseModelApiName(value: string | undefined): string | null {
+export function getBaseModelApiName(value: string | undefined): string | null {
   const trimmed = value?.trim()
   if (!trimmed) {
     return null
@@ -224,24 +232,8 @@ function inferRemoteModelOpenAIShimConfig(
     return { removeBodyFields: ['store'] }
   }
 
-  // Only infer the Z.AI GLM shim for routes without a catalog entry
-  // (direct/aggregator aliases like `glm-5.2` or `openrouter/zhipu/glm-5.2`).
-  // Catalog-backed GLM routes declare their own contract via
-  // `transportOverrides.openaiShim`: Z.AI-contract routes (zai, opencode-go,
-  // atlas-cloud) opt in explicitly, while non-Z.AI ones (nearai, fireworks)
-  // keep their provider-specific request shape instead of this shim.
-  const hasGlm = segments.some(s => /^glm-\d/.test(s))
-  const isFireworks = segments.some(s => s === 'fireworks')
-  if (hasGlm && !isFireworks && !catalogEntry) {
-    // `tool_stream` is a Z.AI-proprietary streaming extension. Only a catalog
-    // entry may opt into it (Z.AI-contract gateways set it via
-    // `transportOverrides.openaiShim`); it must not be inferred from the model
-    // name alone. An arbitrary OpenAI-compatible gateway serving GLM — e.g.
-    // NVIDIA NIM (`integrate.api.nvidia.com`) — rejects the request with
-    // `400 Unsupported parameter(s): tool_stream` (#1896). Keep the
-    // reasoning-shaping fields (which any GLM endpoint benefits from) but drop
-    // tool streaming; without it tool calls simply aren't streamed.
-    return { ...ZAI_GLM_OPENAI_SHIM, enableToolStreaming: false }
+  if (segments.some(s => /^glm-\d/.test(s)) && !catalogEntry) {
+    return GLM_OPENAI_SHIM
   }
 
   return undefined
@@ -263,7 +255,6 @@ export function resolveOpenAIShimRuntimeContext(options?: {
   processEnv?: NodeJS.ProcessEnv
   baseUrl?: string
   model?: string
-  activeProfileProvider?: string
   treatAsLocal?: boolean
   preferBaseUrlRoute?: boolean
 }): OpenAIShimRuntimeContext {
@@ -280,34 +271,39 @@ export function resolveOpenAIShimRuntimeContext(options?: {
     runtimeEnv.OPENAI_MODEL = options.model
   }
 
-  const activeRouteId = resolveActiveRouteIdFromEnv(runtimeEnv, {
-    activeProfileProvider: options?.activeProfileProvider,
-    activeProfileBaseUrl: options?.baseUrl,
-  })
+  const activeRouteId = resolveActiveRouteIdFromEnv(runtimeEnv)
   const baseUrlRouteId = resolveRouteIdFromBaseUrl(options?.baseUrl)
   const routeId =
     options?.preferBaseUrlRoute && options.baseUrl !== undefined
       ? baseUrlRouteId
       : baseUrlRouteId &&
-        (!activeRouteId || activeRouteId === 'anthropic' || activeRouteId === 'openai')
+        (!activeRouteId)
         ? baseUrlRouteId
         : activeRouteId
   const descriptor =
     routeId && routeId !== 'anthropic'
       ? getRouteDescriptor(routeId)
       : null
-  const effectiveBaseUrl =
-    options?.baseUrl ?? runtimeEnv.OPENAI_BASE_URL ?? runtimeEnv.OPENAI_API_BASE
+  const staticEntry = findCatalogEntryForApiName(routeId, options?.model)
+  // Hybrid routes may only learn a model's transport contract through
+  // discovery (e.g. OpenCode Go's `/messages` models). Fall back to the cached
+  // discovered entry so those overrides reach request planning too, not just
+  // runtime limits. Keep the static entry separate: the name-based GLM shim
+  // inference deliberately skips catalog-backed models, and a discovered row
+  // without transport overrides must not silently drop that inferred shim.
   const catalogEntry =
-    descriptor && routeId
-      ? getCatalogEntryForModel(routeId, options?.model)
-      : null
+    staticEntry ??
+    (descriptor && routeId
+      ? findCachedCatalogEntryForApiName(routeId, options?.model, runtimeEnv, {
+          includeStale: true,
+        })
+      : null)
   const inferredConfig =
     options?.treatAsLocal === true
       ? {
           maxTokensField: 'max_tokens' as const,
         }
-      : inferRemoteModelOpenAIShimConfig(options?.model, catalogEntry)
+      : inferRemoteModelOpenAIShimConfig(options?.model, staticEntry)
 
   return {
     routeId,
@@ -422,17 +418,14 @@ function findCatalogEntryForApiName(
   routeId: string | null,
   modelApiName: string | undefined,
 ): ModelCatalogEntry | null {
-  if (!routeId || routeId === 'anthropic') {
-    return null
-  }
-
-  return getCatalogEntryForModel(routeId, modelApiName)
+  return routeId ? getCatalogEntryForModel(routeId, modelApiName) : null
 }
 
 function findCachedCatalogEntryForApiName(
   routeId: string | null,
   modelApiName: string | undefined,
   runtimeEnv: NodeJS.ProcessEnv,
+  options?: { includeStale?: boolean },
 ): ModelCatalogEntry | null {
   const normalizedModel = normalizeModelApiName(modelApiName)
   if (!routeId || routeId === 'anthropic' || !normalizedModel) {
@@ -449,11 +442,13 @@ function findCachedCatalogEntryForApiName(
     resolveRouteCredentialValue({ routeId, baseUrl, processEnv: runtimeEnv }),
   )
   const cacheKey = getDiscoveryCacheKey(routeId, {
+    processEnv: runtimeEnv,
     baseUrl,
     apiKey,
-    headers: parseCustomHeadersEnv(runtimeEnv.ANTHROPIC_CUSTOM_HEADERS),
   })
-  const cached = getCachedModelsSync(cacheKey, getDiscoveryCacheTtlMs(routeId))
+  const cached = getCachedModelsSync(cacheKey, getDiscoveryCacheTtlMs(routeId), {
+    includeStale: options?.includeStale === true,
+  })
 
   return (
     cached?.models.find(entry =>
@@ -462,13 +457,35 @@ function findCachedCatalogEntryForApiName(
   )
 }
 
+export type ModelContextWindowSource =
+  | 'env-exact'
+  | 'route-catalog'
+  | 'env-prefix'
+  | 'model-limits'
+  | 'discovery'
+  | 'model-descriptor'
+
 export function resolveModelRuntimeLimits(options: {
   model: string
   processEnv?: NodeJS.ProcessEnv
   baseUrl?: string
-  activeProfileProvider?: string
   resolvedRouteId?: string | null
 }): ModelRuntimeLimits {
+  const { contextWindow, maxOutputTokens } =
+    resolveModelRuntimeLimitsWithSource(options)
+  return { contextWindow, maxOutputTokens }
+}
+
+/**
+ * Same resolution as resolveModelRuntimeLimits, also reporting which candidate
+ * supplied the context window (for diagnostics such as /ctx).
+ */
+export function resolveModelRuntimeLimitsWithSource(options: {
+  model: string
+  processEnv?: NodeJS.ProcessEnv
+  baseUrl?: string
+  resolvedRouteId?: string | null
+}): ModelRuntimeLimits & { contextWindowSource?: ModelContextWindowSource } {
   const processEnv = options.processEnv ?? process.env
   const runtimeEnv: NodeJS.ProcessEnv = { ...processEnv }
   if (options.baseUrl !== undefined) {
@@ -477,10 +494,7 @@ export function resolveModelRuntimeLimits(options: {
 
   const routeId = options.resolvedRouteId !== undefined
     ? options.resolvedRouteId
-    : resolveActiveRouteIdFromEnv(runtimeEnv, {
-      activeProfileProvider: options?.activeProfileProvider,
-      activeProfileBaseUrl: options?.baseUrl,
-    })
+    : resolveActiveRouteIdFromEnv(runtimeEnv)
   const modelApiName = getBaseModelApiName(options.model) ?? options.model
   const catalogEntry = findCatalogEntryForApiName(routeId, modelApiName)
   const cachedCatalogEntry = findCachedCatalogEntryForApiName(
@@ -526,14 +540,22 @@ export function resolveModelRuntimeLimits(options: {
   // Keep `settings` strictly below `prefix` so a broad env-prefix override is
   // never silently overtaken by a settings entry — matching the scalar
   // getOpenAIContextWindow, where env (exact or prefix) beats settings.
+  const contextWindowCandidates: Array<
+    [ModelContextWindowSource, number | null | undefined]
+  > = [
+    ['env-exact', externalContextWindow.exact],
+    ['route-catalog', catalogEntry?.contextWindow],
+    ['env-prefix', externalContextWindow.prefix],
+    ['model-limits', externalContextWindow.settings],
+    ['discovery', cachedCatalogEntry?.contextWindow],
+    ['model-descriptor', modelDescriptor?.contextWindow],
+  ]
+  const contextWindowMatch = contextWindowCandidates.find(
+    ([, value]) => value !== undefined && value !== null,
+  )
   return {
-    contextWindow:
-      externalContextWindow.exact ??
-      catalogEntry?.contextWindow ??
-      externalContextWindow.prefix ??
-      externalContextWindow.settings ??
-      cachedCatalogEntry?.contextWindow ??
-      modelDescriptor?.contextWindow,
+    contextWindow: contextWindowMatch?.[1] ?? undefined,
+    contextWindowSource: contextWindowMatch?.[0],
     maxOutputTokens:
       externalMaxOutputTokens.exact ??
       catalogEntry?.maxOutputTokens ??
@@ -544,55 +566,7 @@ export function resolveModelRuntimeLimits(options: {
   }
 }
 
-export function usesAnthropicNativeMessageFormat(options?: {
-  processEnv?: NodeJS.ProcessEnv
-  model?: string
-  activeProfileProvider?: string
-  providerCategory?:
-    | 'firstParty'
-    | 'bedrock'
-    | 'vertex'
-    | 'foundry'
-    | 'openai'
-    | 'gemini'
-    | 'github'
-    | 'codex'
-    | 'nvidia-nim'
-    | 'minimax'
-    | 'mistral'
-}): boolean {
-  const processEnv = options?.processEnv ?? process.env
-  const providerCategory = options?.providerCategory
-
-  if (
-    providerCategory === 'firstParty' ||
-    providerCategory === 'bedrock' ||
-    providerCategory === 'vertex' ||
-    providerCategory === 'foundry'
-  ) {
-    return true
-  }
-
-  if (providerCategory && providerCategory !== 'github') {
-    return false
-  }
-
-  const routeId = resolveActiveRouteIdFromEnv(processEnv, {
-    activeProfileProvider: options?.activeProfileProvider,
-  })
-
-  if (
-    routeId === 'anthropic' ||
-    routeId === 'bedrock' ||
-    routeId === 'vertex'
-  ) {
-    return true
-  }
-
-  if (routeId !== 'github') {
-    return false
-  }
-
-  const model = options?.model?.trim() || processEnv.OPENAI_MODEL?.trim() || ''
-  return model.toLowerCase().includes('claude-')
+/** O OpenRouter usa o formato chat-completions; nunca o nativo da Anthropic. */
+export function usesAnthropicNativeMessageFormat(_options?: unknown): boolean {
+  return false
 }

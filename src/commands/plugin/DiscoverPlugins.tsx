@@ -638,13 +638,6 @@ export function DiscoverPlugins({
           <Text dimColor> {figures.arrowDown} more below</Text>
         </Box>}
 
-      {/* Error messages */}
-      {error && <Box marginTop={1}>
-          <Text color="error">
-            {figures.cross} {error}
-          </Text>
-        </Box>}
-
       <DiscoverPluginsKeyHint hasSelection={selectedForInstall.size > 0} canToggle={selectedIndex < filteredPlugins.length && !filteredPlugins[selectedIndex]?.isInstalled} />
     </Box>;
 }
@@ -713,7 +706,7 @@ function EmptyStateMessage(t0) {
       {
         let t1;
         if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-          t1 = <><Text dimColor={true}>Git is required to install marketplaces.</Text><Text dimColor={true}>Please install git and restart OpenClaude.</Text></>;
+          t1 = <><Text dimColor={true}>Git is required to install marketplaces.</Text><Text dimColor={true}>Please install git and restart HuberClaude.</Text></>;
           $[0] = t1;
         } else {
           t1 = $[0];

@@ -2,14 +2,14 @@
  * No-op GrowthBook stub — all feature gates return false / default values,
  * all config lookups return the provided default, and initialization is a no-op.
  *
- * OpenClaude does not phone home. This module replaces the original
+ * HuberClaude does not phone home. This module replaces the original
  * analytics-driven GrowthBook client with a local-only implementation that
  * reads feature flags from ~/.openclaude/feature-flags.json for developer overrides.
  *
  * Priority: OPENCLAUDE_FEATURE_FLAGS_FILE env > CLAUDE_FEATURE_FLAGS_FILE env > ~/.openclaude/feature-flags.json > defaultValue
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 

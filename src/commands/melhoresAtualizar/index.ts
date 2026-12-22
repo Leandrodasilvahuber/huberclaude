@@ -6,7 +6,7 @@ export default {
   name: 'melhores-atualizar',
   aliases: ['atualizar-melhores'],
   get description() {
-    return 'Busca e testa os modelos grátis de todos os provedores e atualiza a lista /melhores'
+    return 'Busca e testa os modelos grátis do OpenRouter e atualiza a lista /melhores'
   },
   argumentHint: '',
   get immediate() {

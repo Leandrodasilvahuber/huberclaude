@@ -1,14 +1,10 @@
-import { feature } from 'bun:bundle';
 import * as React from 'react';
 import { memo, useMemo } from 'react';
-import { getKairosActive, getSdkBetas } from '../bootstrap/state.js';
 import { useMainLoopModel } from '../hooks/useMainLoopModel.js';
 import type { ReadonlySettings } from '../hooks/useSettings.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { Box, Text } from '../ink.js';
 import { getOpenRouterFuelGauge, useOpenRouterUsage } from '../services/openRouterUsageCache.js';
-import { getRawUtilization } from '../services/claudeAiLimits.js';
-import { useClaudeAiLimits } from '../services/claudeAiLimitsHook.js';
 import { useAppState } from '../state/AppState.js';
 import type { Message } from '../types/message.js';
 import { getGlobalConfig } from '../utils/config.js';
@@ -28,9 +24,6 @@ import { formatTokenCount } from '../utils/format.js';
  * computation — no subprocess, no debounce.
  */
 export function builtinStatusLineShouldDisplay(settings: ReadonlySettings, config = getGlobalConfig()): boolean {
-  // Assistant mode: fields reflect the REPL/daemon process, not the agent
-  // child — hide, same as statusLineShouldDisplay.
-  if (feature('KAIROS') && getKairosActive()) return false;
   // A configured custom statusline command always wins.
   if (settings?.statusLine !== undefined) return false;
   return config.defaultStatusLineEnabled ?? true;
@@ -60,11 +53,6 @@ export type BuiltinStatusData = {
   /** Compact fuel form used when width is tight. */
   fuelShort?: string | null;
   fuelColor?: keyof Theme;
-  /** Worst rate-limit window, or null when no utilization data (API-key users). */
-  rateLimit: {
-    label: string;
-    usedPercent: number;
-  } | null;
 };
 export function buildBuiltinStatusSegments(data: BuiltinStatusData): StatusSegment[] {
   const segments: StatusSegment[] = [{
@@ -103,15 +91,6 @@ export function buildBuiltinStatusSegments(data: BuiltinStatusData): StatusSegme
       text: data.fuel,
       shortText: data.fuelShort ?? data.fuel,
       color: data.fuelColor
-    });
-  }
-  if (data.rateLimit) {
-    const pct = Math.round(data.rateLimit.usedPercent);
-    segments.push({
-      key: 'rateLimit',
-      priority: 3,
-      text: `${data.rateLimit.label} ${pct}%`,
-      color: pct >= 85 ? 'error' : pct >= 60 ? 'warning' : undefined
     });
   }
   if (!isInBundledMode()) {
@@ -174,15 +153,6 @@ export function fitSegments(segments: StatusSegment[], maxWidth: number): Status
   return fits(result) ? result : [];
 }
 
-/** Worst (most-used) of the 5h/7d rate-limit windows, or null without data. */
-export function getWorstRateLimit(): BuiltinStatusData['rateLimit'] {
-  const raw = getRawUtilization();
-  const candidates: { label: string; usedPercent: number }[] = [];
-  if (raw.five_hour) candidates.push({ label: '5h', usedPercent: raw.five_hour.utilization * 100 });
-  if (raw.seven_day) candidates.push({ label: '7d', usedPercent: raw.seven_day.utilization * 100 });
-  if (candidates.length === 0) return null;
-  return candidates.reduce((worst, c) => c.usedPercent > worst.usedPercent ? c : worst);
-}
 type Props = {
   // Same contract as StatusLine: messages stay behind a ref;
   // lastAssistantMessageId is the re-render/recompute trigger.
@@ -196,8 +166,6 @@ function BuiltinStatusLineInner({
   const permissionMode = useAppState(s => s.toolPermissionContext.mode);
   // AppState-sourced model — same source as API requests (see StatusLine).
   const mainLoopModel = useMainLoopModel();
-  // Subscribe to rate-limit header updates so the segment stays fresh.
-  useClaudeAiLimits();
   // Subscribe to OpenRouter usage updates so the fuel gauge stays fresh.
   const { snapshot: usageSnapshot } = useOpenRouterUsage();
   const {
@@ -211,7 +179,7 @@ function BuiltinStatusLineInner({
       mainLoopModel,
       exceeds200kTokens
     });
-    const contextWindowSize = getContextWindowForModel(runtimeModel, getSdkBetas());
+    const contextWindowSize = getContextWindowForModel(runtimeModel);
     const currentUsage = getCurrentUsage(msgs);
     const contextPercentages = calculateContextPercentages(currentUsage, contextWindowSize);
     const inputTokens = currentUsage
@@ -233,7 +201,6 @@ function BuiltinStatusLineInner({
   const fuelGauge = usageSnapshot ? getOpenRouterFuelGauge() : null;
   const segments = fitSegments(buildBuiltinStatusSegments({
     ...computed,
-    rateLimit: getWorstRateLimit(),
     fuel: fuelGauge?.text ?? null,
     fuelShort: fuelGauge?.shortText ?? null,
     fuelColor: fuelGauge?.color

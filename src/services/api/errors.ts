@@ -7,40 +7,22 @@ import type {
   BetaMessage,
   BetaStopReason,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
-import { AFK_MODE_BETA_HEADER } from 'src/constants/betas.js'
 import type { SDKAssistantMessageError } from 'src/entrypoints/agentSdkTypes.js'
 import type {
   AssistantMessage,
   Message,
   UserMessage,
 } from 'src/types/message.js'
-import {
-  getAnthropicApiKeyWithSource,
-  getClaudeAIOAuthTokens,
-  getOauthAccountInfo,
-  isClaudeAISubscriber,
-} from 'src/utils/auth.js'
-import {
-  createAssistantAPIErrorMessage,
-  NO_RESPONSE_REQUESTED,
-} from 'src/utils/messages.js'
-import {
-  getDefaultMainLoopModel,
-  getDefaultMainLoopModelSetting,
-  isNonCustomOpusModel,
-} from 'src/utils/model/model.js'
+import { createAssistantAPIErrorMessage } from 'src/utils/messages.js'
+import { getDefaultMainLoopModel } from 'src/utils/model/model.js'
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
-import {
-  getAPIProvider,
-  isFirstPartyAnthropicBaseUrl,
-  isFirstPartyAnthropicProvider,
-} from 'src/utils/model/providers.js'
+import { matchesModelIdAtBoundary } from 'src/utils/model/modelIdMatch.js'
+import { getAPIProvider } from 'src/utils/model/providers.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import {
   API_PDF_MAX_PAGES,
   PDF_TARGET_RAW_SIZE,
 } from '../../constants/apiLimits.js'
-import { isEnvTruthy } from '../../utils/envUtils.js'
 import { formatFileSize } from '../../utils/format.js'
 import { ImageResizeError } from '../../utils/imageResizer.js'
 import { RequestImageDimensionsError } from '../../utils/requestImageValidation.js'
@@ -49,12 +31,6 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
-import {
-  type ClaudeAILimits,
-  getRateLimitErrorMessage,
-  type OverageDisabledReason,
-} from '../claudeAiLimits.js'
-import { shouldProcessRateLimits } from '../rateLimitMocking.js' // Used for /mock-limits command
 import { extractConnectionErrorDetails, formatAPIError } from './errorUtils.js'
 import {
   extractOpenAICategoryHost,
@@ -89,7 +65,7 @@ function mapOpenAICompatibilityFailureToAssistantMessage(options: {
     case 'connection_refused':
       return createAssistantAPIErrorMessage({
         content: isLocalhost
-          ? 'Could not connect to the local OpenAI-compatible provider. Ensure the local server is running, then use OPENAI_BASE_URL=http://127.0.0.1:11434/v1 for Ollama.'
+          ? 'Could not connect to the local OpenAI-compatible provider. Ensure the local server is running.'
           : `Could not connect to the provider at ${options.host}. Verify OPENAI_BASE_URL is correct and that the host is reachable.`,
         error: 'unknown',
       })
@@ -97,7 +73,7 @@ function mapOpenAICompatibilityFailureToAssistantMessage(options: {
     case 'endpoint_not_found':
       return createAssistantAPIErrorMessage({
         content: isLocalhost
-          ? 'Provider endpoint was not found. Confirm OPENAI_BASE_URL targets an OpenAI-compatible /v1 endpoint (for Ollama: http://127.0.0.1:11434/v1).'
+          ? 'Provider endpoint was not found. Confirm OPENAI_BASE_URL targets an OpenAI-compatible /v1 endpoint.'
           : `Provider endpoint at ${options.host} returned 404. Verify OPENAI_BASE_URL is correct and that the selected model (${options.model}) is supported by this provider.`,
         error: 'invalid_request',
       })
@@ -111,7 +87,7 @@ function mapOpenAICompatibilityFailureToAssistantMessage(options: {
 
     case 'model_not_found':
       return createAssistantAPIErrorMessage({
-        content: `The selected model (${options.model}) is not available on this provider. Run ${switchCmd} to choose another model, or verify installed local models (for Ollama: ollama list).`,
+        content: `The selected model (${options.model}) is not available on this provider. Run ${switchCmd} to choose another model.`,
         error: 'invalid_request',
       })
 
@@ -380,19 +356,13 @@ export const CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE = 'Credit balance is too low'
 export const INVALID_API_KEY_ERROR_MESSAGE = 'Not logged in · Please run /login'
 export const INVALID_API_KEY_ERROR_MESSAGE_EXTERNAL =
   'Invalid API key · Fix external API key'
-export const ORG_DISABLED_ERROR_MESSAGE_ENV_KEY_WITH_OAUTH =
-  'Your ANTHROPIC_API_KEY belongs to a disabled organization · Unset the environment variable to use your subscription instead'
-export const ORG_DISABLED_ERROR_MESSAGE_ENV_KEY =
-  'Your ANTHROPIC_API_KEY belongs to a disabled organization · Update or unset the environment variable'
 export const TOKEN_REVOKED_ERROR_MESSAGE =
   'OAuth token revoked · Please run /login'
 export const CCR_AUTH_ERROR_MESSAGE =
   'Authentication error · This may be a temporary network issue, please try again'
 export const REPEATED_529_ERROR_MESSAGE = 'Repeated 529 Overloaded errors'
 export function getCustomOffSwitchMessage(): string {
-  return isFirstPartyAnthropicProvider()
-    ? 'Opus is experiencing high load, please use /model to switch to Sonnet'
-    : 'The API is experiencing high load, please try again shortly or use /model to switch models'
+  return 'The API is experiencing high load, please try again shortly or use /model to switch models'
 }
 // Backward-compatible constant for string matching in error handlers
 export const CUSTOM_OFF_SWITCH_MESSAGE =
@@ -451,104 +421,7 @@ export function getVisionNotSupportedErrorMessage(): string {
     : interactiveMessage!
 }
 export const OAUTH_ORG_NOT_ALLOWED_ERROR_MESSAGE =
-  'Your account does not have access to OpenClaude. Please run /login.'
-
-// OpenCode Go subscription quota exhaustion. The opencode.ai gateway returns
-// 429 with one of these error types in the response body:
-//   - FreeUsageLimitError: free tier exhausted, upgrade required
-//   - GoUsageLimitError: paid Go subscription limit hit (rolling/weekly/monthly)
-// The `retry-after` header (seconds) indicates when the paid limit resets.
-// See https://github.com/anomalyco/opencode packages/opencode/src/session/retry.ts
-// for the canonical implementation we're mirroring.
-export const OPENCODE_GO_FREE_LIMIT_ERROR_MESSAGE =
-  'OpenCode Go free usage exhausted · Subscribe at https://opencode.ai/go'
-export const OPENCODE_GO_USAGE_LIMIT_ERROR_MESSAGE =
-  'OpenCode Go subscription limit reached · See https://opencode.ai/workspace/go'
-
-function getOpenCodeGoAssistantMessage(error: APIError): AssistantMessage | null {
-  const goLimit = parseOpenCodeGoLimitError(error)
-  if (!goLimit) return null
-
-  if (goLimit.kind === 'free') {
-    return createAssistantAPIErrorMessage({
-      content: OPENCODE_GO_FREE_LIMIT_ERROR_MESSAGE,
-      error: 'rate_limit',
-    })
-  }
-
-  const reset =
-    goLimit.retryAfterSeconds !== undefined
-      ? ` · Resets in ${formatResetDuration(goLimit.retryAfterSeconds)}`
-      : ''
-  const workspace =
-    goLimit.workspace && goLimit.workspace !== 'default'
-      ? ` · Workspace: ${goLimit.workspace}`
-      : ''
-  const limit = goLimit.limitName ? ` · Limit: ${goLimit.limitName}` : ''
-  return createAssistantAPIErrorMessage({
-    content: `${OPENCODE_GO_USAGE_LIMIT_ERROR_MESSAGE}${limit}${workspace}${reset}`,
-    error: 'rate_limit',
-  })
-}
-
-function parseOpenCodeGoLimitError(
-  error: APIError,
-): {
-  kind: 'free' | 'go'
-  limitName?: string
-  workspace?: string
-  retryAfterSeconds?: number
-} | null {
-  const requestUrl = error.headers?.get?.('x-opencode-request-url')
-  let isOpencodeGo = false
-  if (typeof requestUrl === 'string') {
-    isOpencodeGo = requestUrl.includes('opencode.ai/zen/go')
-  } else {
-    isOpencodeGo = (process.env.OPENAI_BASE_URL ?? '').includes('opencode.ai/zen/go')
-  }
-  if (!isOpencodeGo) return null
-
-  const body = error.message ?? ''
-  const retryAfter = error.headers?.get?.('retry-after')
-  const retryAfterSeconds = retryAfter ? Number(retryAfter) : undefined
-
-  if (body.includes('FreeUsageLimitError')) {
-    return { kind: 'free' }
-  }
-  if (body.includes('GoUsageLimitError')) {
-    const limitNameMatch = body.match(/"limitName"\s*:\s*"([^"]+)"/)
-    const workspaceMatch = body.match(/"workspace"\s*:\s*"([^"]+)"/)
-    return {
-      kind: 'go',
-      limitName: limitNameMatch?.[1],
-      workspace: workspaceMatch?.[1],
-      retryAfterSeconds:
-        typeof retryAfterSeconds === 'number' && !isNaN(retryAfterSeconds)
-          ? retryAfterSeconds
-          : undefined,
-    }
-  }
-  return null
-}
-
-// True when the error is an OpenCode Go subscription/free quota exhaustion
-// (429 with FreeUsageLimitError / GoUsageLimitError from the opencode.ai Go
-// gateway). Callers use this to keep the specific OpenCode Go assistant
-// message intact instead of clobbering it with the generic quota guard.
-export function isOpenCodeGoQuotaError(error: unknown): boolean {
-  return error instanceof APIError && parseOpenCodeGoLimitError(error) !== null
-}
-
-function formatResetDuration(seconds: number): string {
-  const days = Math.floor(seconds / 86400)
-  const hours = Math.floor((seconds % 86400) / 3600)
-  const minutes = Math.floor((seconds % 3600) / 60)
-  const parts: string[] = []
-  if (days > 0) parts.push(`${days}d`)
-  if (hours > 0) parts.push(`${hours}h`)
-  if (minutes > 0 && days === 0) parts.push(`${minutes}m`)
-  return parts.join(' ') || 'soon'
-}
+  'Your account does not have access to HuberClaude. Please run /login.'
 
 export function getTokenRevokedErrorMessage(): string {
   return getIsNonInteractiveSession()
@@ -563,12 +436,12 @@ export function getOauthOrgNotAllowedErrorMessage(): string {
 }
 
 /**
- * Check if we're in CCR (Claude Code Remote) mode.
+ * Check if we're in CCR (HuberClaude Remote) mode.
  * In CCR mode, auth is handled via JWTs provided by the infrastructure,
  * not via /login. Transient auth errors should suggest retrying, not logging in.
  */
 function isCCRMode(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  return false
 }
 
 // Temp helper to log tool_use/tool_result mismatch errors
@@ -818,15 +691,6 @@ export function getAssistantMessageFromError(
     }
   }
 
-  // OpenCode Go subscription quota exhaustion (429 with FreeUsageLimitError
-  // or GoUsageLimitError in the body). Check this before generic
-  // OpenAI-compatible markers so shim-shaped quota errors keep the
-  // provider-specific subscribe/reset guidance.
-  if (error instanceof APIError) {
-    const goMessage = getOpenCodeGoAssistantMessage(error)
-    if (goMessage) return goMessage
-  }
-
   // OpenAI-compatible transport and HTTP failures include structured category
   // markers from openaiShim.ts for actionable end-user remediation.
   if (error instanceof APIError) {
@@ -848,105 +712,6 @@ export function getAssistantMessageFromError(
   ) {
     return createAssistantAPIErrorMessage({
       content: getCustomOffSwitchMessage(),
-      error: 'rate_limit',
-    })
-  }
-
-  if (
-    error instanceof APIError &&
-    error.status === 429 &&
-    shouldProcessRateLimits(isClaudeAISubscriber())
-  ) {
-    // Check if this is the new API with multiple rate limit headers
-    const rateLimitType = error.headers?.get?.(
-      'anthropic-ratelimit-unified-representative-claim',
-    ) as 'five_hour' | 'seven_day' | 'seven_day_opus' | null
-
-    const overageStatus = error.headers?.get?.(
-      'anthropic-ratelimit-unified-overage-status',
-    ) as 'allowed' | 'allowed_warning' | 'rejected' | null
-
-    // If we have the new headers, use the new message generation
-    if (rateLimitType || overageStatus) {
-      // Build limits object from error headers to determine the appropriate message
-      const limits: ClaudeAILimits = {
-        status: 'rejected',
-        unifiedRateLimitFallbackAvailable: false,
-        isUsingOverage: false,
-      }
-
-      // Extract rate limit information from headers
-      const resetHeader = error.headers?.get?.(
-        'anthropic-ratelimit-unified-reset',
-      )
-      if (resetHeader) {
-        limits.resetsAt = Number(resetHeader)
-      }
-
-      if (rateLimitType) {
-        limits.rateLimitType = rateLimitType
-      }
-
-      if (overageStatus) {
-        limits.overageStatus = overageStatus
-      }
-
-      const overageResetHeader = error.headers?.get?.(
-        'anthropic-ratelimit-unified-overage-reset',
-      )
-      if (overageResetHeader) {
-        limits.overageResetsAt = Number(overageResetHeader)
-      }
-
-      const overageDisabledReason = error.headers?.get?.(
-        'anthropic-ratelimit-unified-overage-disabled-reason',
-      ) as OverageDisabledReason | null
-      if (overageDisabledReason) {
-        limits.overageDisabledReason = overageDisabledReason
-      }
-
-      // Use the new message format for all new API rate limits
-      const specificErrorMessage = getRateLimitErrorMessage(limits, model)
-      if (specificErrorMessage) {
-        return createAssistantAPIErrorMessage({
-          content: specificErrorMessage,
-          error: 'rate_limit',
-        })
-      }
-
-      // If getRateLimitErrorMessage returned null, it means the fallback mechanism
-      // will handle this silently (e.g., Opus -> Sonnet fallback for eligible users).
-      // Return NO_RESPONSE_REQUESTED so no error is shown to the user, but the
-      // message is still recorded in conversation history for Claude to see.
-      return createAssistantAPIErrorMessage({
-        content: NO_RESPONSE_REQUESTED,
-        error: 'rate_limit',
-      })
-    }
-
-    // No quota headers — this is NOT a quota limit. Surface what the API actually
-    // said instead of a generic "Rate limit reached". Entitlement rejections
-    // (e.g. 1M context without Extra Usage) and infra capacity 429s land here.
-    if (error.message.includes('Extra usage is required for long context')) {
-      const hint = getIsNonInteractiveSession()
-        ? 'enable extra usage at claude.ai/settings/usage, or use --model to switch to standard context'
-        : 'run /extra-usage to enable, or /model to switch to standard context'
-      return createAssistantAPIErrorMessage({
-        content: `${API_ERROR_MESSAGE_PREFIX}: Extra usage is required for 1M context · ${hint}`,
-        error: 'rate_limit',
-      })
-    }
-    // SDK's APIError.makeMessage prepends "429 " and JSON-stringifies the body
-    // when there's no top-level .message — extract the inner error.message.
-    const stripped = error.message.replace(/^429\s+/, '')
-    const innerMessage = stripped.match(/"message"\s*:\s*"([^"]*)"/)?.[1]
-    const detail = innerMessage || stripped
-    const retryAfter = (error as APIError).headers?.get?.('retry-after')
-    const retryHint = retryAfter && !isNaN(Number(retryAfter))
-      ? `Try again in ${retryAfter} seconds.`
-      : 'Try again in a few seconds.'
-    return createAssistantAPIErrorMessage({
-      content: `${API_ERROR_MESSAGE_PREFIX}: Request rejected (429) · ${detail || 'this may be a temporary capacity issue'} — ${retryHint}`,
       error: 'rate_limit',
     })
   }
@@ -1044,22 +809,6 @@ export function getAssistantMessageFromError(
     })
   }
 
-  // Server rejected the afk-mode beta header (plan does not include auto
-  // mode). AFK_MODE_BETA_HEADER is '' in non-TRANSCRIPT_CLASSIFIER builds,
-  // so the truthy guard keeps this inert there.
-  if (
-    AFK_MODE_BETA_HEADER &&
-    error instanceof APIError &&
-    error.status === 400 &&
-    error.message.includes(AFK_MODE_BETA_HEADER) &&
-    error.message.includes('anthropic-beta')
-  ) {
-    return createAssistantAPIErrorMessage({
-      content: 'Auto mode is unavailable for your plan',
-      error: 'invalid_request',
-    })
-  }
-
   // Check for request too large errors (413 status)
   // This typically happens when a large PDF + conversation context exceeds the 32MB API limit
   if (error instanceof APIError && error.status === 413) {
@@ -1090,25 +839,14 @@ export function getAssistantMessageFromError(
       }
     }
 
-    if (process.env.USER_TYPE === 'ant') {
-      const baseMessage = `API Error: 400 ${error.message}\n\nRun /share and post the JSON file to ${MACRO.FEEDBACK_CHANNEL}.`
-      const rewindInstruction = getIsNonInteractiveSession()
-        ? ''
-        : ' Then, use /rewind to recover the conversation.'
-      return createAssistantAPIErrorMessage({
-        content: baseMessage + rewindInstruction,
-        error: 'invalid_request',
-      })
-    } else {
-      const baseMessage = 'API Error: 400 due to tool use concurrency issues.'
-      const rewindInstruction = getIsNonInteractiveSession()
-        ? ''
-        : ' Run /rewind to recover the conversation.'
-      return createAssistantAPIErrorMessage({
-        content: baseMessage + rewindInstruction,
-        error: 'invalid_request',
-      })
-    }
+    const baseMessage = 'API Error: 400 due to tool use concurrency issues.'
+    const rewindInstruction = getIsNonInteractiveSession()
+      ? ''
+      : ' Run /rewind to recover the conversation.'
+    return createAssistantAPIErrorMessage({
+      content: baseMessage + rewindInstruction,
+      error: 'invalid_request',
+    })
   }
 
   if (
@@ -1138,43 +876,6 @@ export function getAssistantMessageFromError(
     })
   }
 
-  // Check for invalid model name error for subscription users trying to use Opus
-  if (
-    isClaudeAISubscriber() &&
-    error instanceof APIError &&
-    error.status === 400 &&
-    error.message.toLowerCase().includes('invalid model name') &&
-    (isNonCustomOpusModel(model) || model === 'opus')
-  ) {
-    return createAssistantAPIErrorMessage({
-      content:
-        'Claude Opus is not available with the Claude Pro plan. If you have updated your subscription plan recently, run /logout and /login for the plan to take effect.',
-      error: 'invalid_request',
-    })
-  }
-
-  // Check for invalid model name error for Ant users. Claude Code may be
-  // defaulting to a custom internal-only model for Ants, and there might be
-  // Ants using new or unknown org IDs that haven't been gated in.
-  if (
-    process.env.USER_TYPE === 'ant' &&
-    !process.env.ANTHROPIC_MODEL &&
-    error instanceof Error &&
-    error.message.toLowerCase().includes('invalid model name')
-  ) {
-    // Get organization ID from config - only use OAuth account data when actively using OAuth
-    const orgId = getOauthAccountInfo()?.organizationUuid
-    const baseMsg = `[internal] Your org isn't gated into the \`${model}\` model. Either run \`claude\` with \`ANTHROPIC_MODEL=${getDefaultMainLoopModelSetting()}\``
-    const msg = orgId
-      ? `${baseMsg} or share your orgId (${orgId}) in ${MACRO.FEEDBACK_CHANNEL} for help getting access.`
-      : `${baseMsg} or reach out in ${MACRO.FEEDBACK_CHANNEL} for help getting access.`
-
-    return createAssistantAPIErrorMessage({
-      content: msg,
-      error: 'invalid_request',
-    })
-  }
-
   if (
     error instanceof Error &&
     error.message.includes('Your credit balance is too low')
@@ -1182,63 +883,6 @@ export function getAssistantMessageFromError(
     return createAssistantAPIErrorMessage({
       content: CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE,
       error: 'billing_error',
-    })
-  }
-  // "Organization has been disabled" — commonly a stale ANTHROPIC_API_KEY
-  // from a previous employer/project overriding subscription auth. Only handle
-  // the env-var case; apiKeyHelper and /login-managed keys mean the active
-  // auth's org is genuinely disabled with no dormant fallback to point at.
-  if (
-    error instanceof APIError &&
-    error.status === 400 &&
-    error.message.toLowerCase().includes('organization has been disabled')
-  ) {
-    const { source } = getAnthropicApiKeyWithSource()
-    // getAnthropicApiKeyWithSource conflates the env var with FD-passed keys
-    // under the same source value, and in CCR mode OAuth stays active despite
-    // the env var. The three guards ensure we only blame the env var when it's
-    // actually set and actually on the wire.
-    if (
-      source === 'ANTHROPIC_API_KEY' &&
-      process.env.ANTHROPIC_API_KEY &&
-      !isClaudeAISubscriber()
-    ) {
-      const hasStoredOAuth = getClaudeAIOAuthTokens()?.accessToken != null
-      // Not 'authentication_failed' — that triggers VS Code's showLogin(), but
-      // login can't fix this (approved env var keeps overriding OAuth). The fix
-      // is configuration-based (unset the var), so invalid_request is correct.
-      return createAssistantAPIErrorMessage({
-        error: 'invalid_request',
-        content: hasStoredOAuth
-          ? ORG_DISABLED_ERROR_MESSAGE_ENV_KEY_WITH_OAUTH
-          : ORG_DISABLED_ERROR_MESSAGE_ENV_KEY,
-      })
-    }
-  }
-
-  if (
-    error instanceof Error &&
-    error.message.toLowerCase().includes('x-api-key') &&
-    isFirstPartyAnthropicProvider()
-  ) {
-    // In CCR mode, auth is via JWTs - this is likely a transient network issue
-    if (isCCRMode()) {
-      return createAssistantAPIErrorMessage({
-        error: 'authentication_failed',
-        content: CCR_AUTH_ERROR_MESSAGE,
-      })
-    }
-
-    // Check if the API key is from an external source
-    const { source } = getAnthropicApiKeyWithSource()
-    const isExternalSource =
-      source === 'ANTHROPIC_API_KEY' || source === 'apiKeyHelper'
-
-    return createAssistantAPIErrorMessage({
-      error: 'authentication_failed',
-      content: isExternalSource
-        ? INVALID_API_KEY_ERROR_MESSAGE_EXTERNAL
-        : INVALID_API_KEY_ERROR_MESSAGE,
     })
   }
 
@@ -1285,26 +929,7 @@ export function getAssistantMessageFromError(
       error: 'authentication_failed',
       content: getIsNonInteractiveSession()
         ? `Failed to authenticate. ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`
-        : isFirstPartyAnthropicProvider()
-          ? `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`
-          : `${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your provider credential configuration.`,
-    })
-  }
-
-  // Bedrock errors like "403 You don't have access to the model with the specified model ID."
-  // don't contain the actual model ID
-  if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
-    error instanceof Error &&
-    error.message.toLowerCase().includes('model id')
-  ) {
-    const switchCmd = getIsNonInteractiveSession() ? '--model' : '/model'
-    const fallbackSuggestion = get3PModelFallbackSuggestion(model)
-    return createAssistantAPIErrorMessage({
-      content: fallbackSuggestion
-        ? `${API_ERROR_MESSAGE_PREFIX} (${model}): ${error.message}. Try ${switchCmd} to switch to ${fallbackSuggestion}.`
-        : `${API_ERROR_MESSAGE_PREFIX} (${model}): ${error.message}. Run ${switchCmd} to pick a different model.`,
-      error: 'invalid_request',
+        : `${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your provider credential configuration.`,
     })
   }
 
@@ -1372,13 +997,46 @@ export function getAssistantMessageFromError(
  * Returns a model name suggestion, or undefined if no suggestion is applicable.
  */
 function get3PModelFallbackSuggestion(model: string): string | undefined {
-  if (isFirstPartyAnthropicProvider()) {
-    return undefined
-  }
   // @[MODEL LAUNCH]: Add a fallback suggestion chain for the new model → previous version for 3P
   const m = model.toLowerCase()
   // Mirror the validation-time fallback chain in validateModel.ts so the error
   // path suggests the previous Opus for the recent models too.
+  if (
+    matchesModelIdAtBoundary(m, 'claude-fable-5-2') ||
+    matchesModelIdAtBoundary(m, 'claude_fable_5_2')
+  ) {
+    return getModelStrings().opus55
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5_5')
+  ) {
+    return getModelStrings().opus5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5')
+  ) {
+    return getModelStrings().opus48
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5_5')
+  ) {
+    return getModelStrings().sonnet5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5')
+  ) {
+    return getModelStrings().sonnet46
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-haiku-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_haiku_5_5')
+  ) {
+    return getModelStrings().haiku45
+  }
   if (m.includes('opus-4-8') || m.includes('opus_4_8')) {
     return getModelStrings().opus47
   }
@@ -1433,11 +1091,6 @@ export function classifyAPIError(error: unknown): string {
     error.message.includes(CUSTOM_OFF_SWITCH_MESSAGE)
   ) {
     return 'capacity_off_switch'
-  }
-
-  // OpenCode Go subscription quota exhaustion (distinct from generic 429)
-  if (error instanceof APIError && parseOpenCodeGoLimitError(error)) {
-    return 'opencode_go_quota_exhausted'
   }
 
   // Rate limiting
@@ -1579,15 +1232,6 @@ export function classifyAPIError(error: unknown): string {
     return 'auth_error'
   }
 
-  // Bedrock-specific errors
-  if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
-    error instanceof Error &&
-    error.message.toLowerCase().includes('model id')
-  ) {
-    return 'bedrock_model_access'
-  }
-
   // Status code based fallbacks
   if (error instanceof APIError) {
     const status = error.status
@@ -1616,7 +1260,10 @@ export function categorizeRetryableAPIError(
   ) {
     return 'rate_limit'
   }
-  if (error.status === 429) {
+  if (
+    error.status === 429 ||
+    (error.status === 403 && extractOpenAICategoryMarker(error.message ?? '') === 'rate_limited')
+  ) {
     return 'rate_limit'
   }
   if (error.status === 401 || error.status === 403) {
@@ -1639,13 +1286,11 @@ export function getErrorMessageIfRefusal(
   logEvent('tengu_refusal_api_response', {})
 
   const usagePolicyUrl =
-    isFirstPartyAnthropicProvider()
-      ? 'https://www.anthropic.com/legal/aup'
-      : "your provider's acceptable use policy"
+    "your provider's acceptable use policy"
 
   const baseMessage = getIsNonInteractiveSession()
-    ? `${API_ERROR_MESSAGE_PREFIX}: OpenClaude is unable to respond to this request, which appears to violate our Usage Policy (${usagePolicyUrl}). Try rephrasing the request or attempting a different approach.`
-    : `${API_ERROR_MESSAGE_PREFIX}: OpenClaude is unable to respond to this request, which appears to violate our Usage Policy (${usagePolicyUrl}). Please double press esc to edit your last message or start a new session for OpenClaude to assist with a different task.`
+    ? `${API_ERROR_MESSAGE_PREFIX}: HuberClaude is unable to respond to this request, which appears to violate our Usage Policy (${usagePolicyUrl}). Try rephrasing the request or attempting a different approach.`
+    : `${API_ERROR_MESSAGE_PREFIX}: HuberClaude is unable to respond to this request, which appears to violate our Usage Policy (${usagePolicyUrl}). Please double press esc to edit your last message or start a new session for HuberClaude to assist with a different task.`
 
   const defaultModel = getDefaultMainLoopModel()
   const modelSuggestion =

@@ -1,22 +1,20 @@
-import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import type { Dirent } from 'fs'
 // Sync fs primitives for readFileTailSync — separate from fs/promises
 // imports above. Named (not wildcard) per CLAUDE.md style; no collisions
 // with the async-suffixed names.
-import { closeSync, fstatSync, openSync, readSync } from 'fs'
+import { closeSync, existsSync, fstatSync, openSync, readSync } from 'fs'
 import {
   appendFile as fsAppendFile,
   open as fsOpen,
   mkdir,
   readdir,
   readFile,
+  readlink,
   stat,
-  unlink,
-  writeFile,
 } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
-import { basename, dirname, join } from 'path'
+import { basename, dirname, join, relative, sep, isAbsolute, resolve as resolvePath } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -24,20 +22,28 @@ import {
 import {
   getOriginalCwd,
   getPlanSlugCache,
+  getProjectRoot,
   getPromptId,
   getReplayIndexBuilder,
+  getSdkContext,
   getSessionId,
   getSessionProjectDir,
-  switchSession,
+  onSessionSwitch,
 } from '../bootstrap/state.js'
-import { COMMAND_NAME_TAG, TICK_TAG } from '../constants/xml.js'
+import {
+  COMMAND_NAME_TAG,
+  LOCAL_COMMAND_CAVEAT_TAG,
+  LOCAL_COMMAND_STDERR_TAG,
+  LOCAL_COMMAND_STDOUT_TAG,
+} from '../constants/xml.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import * as sessionIngress from '../services/api/sessionIngress.js'
-import { REPL_TOOL_NAME } from '../tools/REPLTool/constants.js'
+import {
+  isReplModeEnabled,
+  REPL_TOOL_NAME,
+} from '../tools/REPLTool/constants.js'
 import {
   type AgentId,
   asAgentId,
-  asSessionId,
   type SessionId,
 } from '../types/ids.js'
 import type { AttributionSnapshotMessage } from '../types/logs.js'
@@ -72,17 +78,20 @@ import { updateSessionName } from './concurrentSessions.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
 import { logForDiagnosticsNoPII } from './diagLogs.js'
-import { getClaudeConfigHomeDir, getProjectsDir, isEnvTruthy } from './envUtils.js'
-import { isFsInaccessible } from './errors.js'
+import { getProjectsDir, isEnvTruthy } from './envUtils.js'
+import { getErrnoCode, isFsInaccessible } from './errors.js'
+import { getTaskOutputPath } from './task/diskOutput.js'
 import type { FileHistorySnapshot } from './fileHistory.js'
 import { formatFileSize } from './format.js'
 import { getFsImplementation } from './fsOperations.js'
 import { getWorktreePaths } from './getWorktreePaths.js'
 import { getBranch } from './git.js'
-import { gracefulShutdownSync, isShuttingDown } from './gracefulShutdown.js'
-import { parseJSONL } from './json.js'
 import { logError } from './log.js'
-import { extractTag, isCompactBoundaryMessage } from './messages.js'
+import {
+  extractTag,
+  isCompactBoundaryMessage,
+  SYNTHETIC_MODEL,
+} from './messages.js'
 import { sanitizePath } from './path.js'
 import {
   extractJsonStringField,
@@ -444,11 +453,6 @@ async function truncateFinalTranscriptLine(
   }
 }
 
-async function* serializeTranscriptEntries(
-  entries: Iterable<unknown>,
-): AsyncGenerator<string> {
-  for (const entry of entries) yield jsonStringify(entry) + '\n'
-}
 
 const SKIP_FIRST_PROMPT_PATTERN =
   /^(?:\s*<[a-z][\w-]*[\s>]|\[Request interrupted by user[^\]]*\])/
@@ -481,6 +485,35 @@ export function isTranscriptMessage(entry: Entry): entry is TranscriptMessage {
  */
 export function isChainParticipant(m: Pick<Message, 'type'>): boolean {
   return m.type !== 'progress'
+}
+
+const LOCAL_COMMAND_TAGS = [
+  COMMAND_NAME_TAG,
+  LOCAL_COMMAND_STDOUT_TAG,
+  LOCAL_COMMAND_STDERR_TAG,
+  LOCAL_COMMAND_CAVEAT_TAG,
+]
+
+/**
+ * True for a message that makes the session worth saving: a real prompt, tool
+ * result or model reply. Local slash-command bookkeeping (`/clear`, `/exit`,
+ * `/sessions` and their output) and synthetic replies are not, so a launch
+ * that only runs commands leaves no transcript behind — no empty "/exit"
+ * entry in /resume and no resume hint for it at exit.
+ */
+function startsConversation(message: Message): boolean {
+  if (message.type === 'assistant') {
+    return message.message.model !== SYNTHETIC_MODEL
+  }
+  if (message.type !== 'user' || message.isMeta) return false
+  const content = message.message.content
+  const blocks =
+    typeof content === 'string' ? [{ type: 'text', text: content }] : content
+  return blocks.some(
+    block =>
+      block.type !== 'text' ||
+      !LOCAL_COMMAND_TAGS.some(tag => block.text.trimStart().startsWith(`<${tag}>`)),
+  )
 }
 
 type LegacyProgressEntry = {
@@ -516,16 +549,23 @@ const EPHEMERAL_PROGRESS_TYPES = new Set([
   'powershell_progress',
   'mcp_progress',
   'waiting_for_task',
-  ...(feature('PROACTIVE') || feature('KAIROS')
-    ? (['sleep_progress'] as const)
-    : []),
 ])
 export function isEphemeralToolProgress(dataType: unknown): boolean {
   return typeof dataType === 'string' && EPHEMERAL_PROGRESS_TYPES.has(dataType)
 }
 
 export function getTranscriptPath(): string {
-  const projectDir = getSessionProjectDir() ?? getProjectDir(getOriginalCwd())
+  // An established session keeps writing to its pinned transcript even
+  // when the working directory moves — entering or exiting a worktree
+  // changes originalCwd without changing the session — so the cached
+  // pointer is the transcript actually receiving writes. Export it
+  // instead of re-deriving a path under the new cwd that no file was
+  // ever written to (consumers opening that path get ENOENT). No pointer
+  // yet (fresh session) keeps the cwd-derived path. The pointer is
+  // per-context-identity, so overlapping SDK sessions keep their own.
+  const pinned = project?.sessionFile ?? null
+  if (pinned !== null) return pinned
+  const projectDir = getSessionProjectDir() ?? getProjectDir(getProjectRoot())
   return join(projectDir, `${getSessionId()}.jsonl`)
 }
 
@@ -545,7 +585,7 @@ export function getTranscriptPathForSession(sessionId: string): string {
   if (sessionId === getSessionId()) {
     return getTranscriptPath()
   }
-  const projectDir = getProjectDir(getOriginalCwd())
+  const projectDir = getProjectDir(getProjectRoot())
   return join(projectDir, `${sessionId}.jsonl`)
 }
 
@@ -573,13 +613,42 @@ export function getAgentTranscriptPath(agentId: AgentId): string {
   // Same sessionProjectDir consistency as getTranscriptPathForSession —
   // subagent transcripts live under the session dir, so if the session
   // transcript is at sessionProjectDir, subagent transcripts are too.
-  const projectDir = getSessionProjectDir() ?? getProjectDir(getOriginalCwd())
+  const projectDir = getSessionProjectDir() ?? getProjectDir(getProjectRoot())
   const sessionId = getSessionId()
   const subdir = agentTranscriptSubdirs.get(agentId)
   const base = subdir
     ? join(projectDir, sessionId, 'subagents', subdir)
     : join(projectDir, sessionId, 'subagents')
   return join(base, `agent-${agentId}.jsonl`)
+}
+
+// Completion can retain a transcript submitted before /clear. Reuse that
+// task's exact output link when no current-session transcript exists; do not
+// search historical sessions. Metadata must follow the same selected file.
+async function getAgentTranscriptReadPath(agentId: AgentId): Promise<string> {
+  const currentPath = getAgentTranscriptPath(agentId)
+  try {
+    await stat(currentPath)
+    return currentPath
+  } catch (error) {
+    if (getErrnoCode(error) !== 'ENOENT') throw error
+  }
+  const outputPath = getTaskOutputPath(agentId)
+  try {
+    const target = resolvePath(dirname(outputPath), await readlink(outputPath))
+    const relativePath = relative(getProjectsDir(), target)
+    const parts = relativePath.split(sep)
+    // Accept only generated project/session/subagents paths for this agent.
+    // Grouping directories and the resumed project override can be released
+    // before this read. Require a destination recorded by this agent's producer.
+    if (!isAbsolute(relativePath) && parts[0] !== '..' && parts.length >= 4 &&
+      validateUuid(parts[1]) && parts[2] === 'subagents' &&
+      parts.at(-1) === `agent-${agentId}.jsonl` &&
+      getProject().sidechainProducerPaths.get(agentId)?.has(target)) return target
+  } catch (error) {
+    if (!isFsInaccessible(error) && getErrnoCode(error) !== 'EINVAL') throw error
+  }
+  return currentPath
 }
 
 function getAgentMetadataPath(agentId: AgentId): string {
@@ -624,8 +693,8 @@ export async function writeAgentMetadata(
 export async function readAgentMetadata(
   agentId: AgentId,
 ): Promise<AgentMetadata | null> {
-  const path = getAgentMetadataPath(agentId)
   try {
+    const path = (await getAgentTranscriptReadPath(agentId)).replace(/\.jsonl$/, '.meta.json')
     const raw = await readFile(path, 'utf-8')
     return JSON.parse(raw) as AgentMetadata
   } catch (e) {
@@ -634,104 +703,15 @@ export async function readAgentMetadata(
   }
 }
 
-export type RemoteAgentMetadata = {
-  taskId: string
-  remoteTaskType: string
-  /** CCR session ID — used to fetch live status from the Sessions API on resume. */
-  sessionId: string
-  title: string
-  command: string
-  spawnedAt: number
-  toolUseId?: string
-  isLongRunning?: boolean
-  isUltraplan?: boolean
-  isRemoteReview?: boolean
-  remoteTaskMetadata?: Record<string, unknown>
-}
 
-function getRemoteAgentsDir(): string {
-  // Same sessionProjectDir fallback as getAgentTranscriptPath — the project
-  // dir (containing the .jsonl), not the session dir, so sessionId is joined.
-  const projectDir = getSessionProjectDir() ?? getProjectDir(getOriginalCwd())
-  return join(projectDir, getSessionId(), 'remote-agents')
-}
 
-function getRemoteAgentMetadataPath(taskId: string): string {
-  return join(getRemoteAgentsDir(), `remote-agent-${taskId}.meta.json`)
-}
 
-/**
- * Persist metadata for a remote-agent task so it can be restored on session
- * resume. Per-task sidecar file (sibling dir to subagents/) survives
- * hydrateSessionFromRemote's .jsonl wipe; status is always fetched fresh
- * from CCR on restore — only identity is persisted locally.
- */
-export async function writeRemoteAgentMetadata(
-  taskId: string,
-  metadata: RemoteAgentMetadata,
-): Promise<void> {
-  const path = getRemoteAgentMetadataPath(taskId)
-  await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, JSON.stringify(metadata))
-}
 
-export async function readRemoteAgentMetadata(
-  taskId: string,
-): Promise<RemoteAgentMetadata | null> {
-  const path = getRemoteAgentMetadataPath(taskId)
-  try {
-    const raw = await readFile(path, 'utf-8')
-    return JSON.parse(raw) as RemoteAgentMetadata
-  } catch (e) {
-    if (isFsInaccessible(e)) return null
-    throw e
-  }
-}
 
-export async function deleteRemoteAgentMetadata(taskId: string): Promise<void> {
-  const path = getRemoteAgentMetadataPath(taskId)
-  try {
-    await unlink(path)
-  } catch (e) {
-    if (isFsInaccessible(e)) return
-    throw e
-  }
-}
 
-/**
- * Scan the remote-agents/ directory for all persisted metadata files.
- * Used by restoreRemoteAgentTasks to reconnect to still-running CCR sessions.
- */
-export async function listRemoteAgentMetadata(): Promise<
-  RemoteAgentMetadata[]
-> {
-  const dir = getRemoteAgentsDir()
-  let entries: Dirent[]
-  try {
-    entries = await readdir(dir, { withFileTypes: true })
-  } catch (e) {
-    if (isFsInaccessible(e)) return []
-    throw e
-  }
-  const results: RemoteAgentMetadata[] = []
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.meta.json')) continue
-    try {
-      const raw = await readFile(join(dir, entry.name), 'utf-8')
-      results.push(JSON.parse(raw) as RemoteAgentMetadata)
-    } catch (e) {
-      // Skip unreadable or corrupt files — a partial write from a crashed
-      // fire-and-forget persist shouldn't take down the whole restore.
-      logForDebugging(
-        `listRemoteAgentMetadata: skipping ${entry.name}: ${String(e)}`,
-      )
-    }
-  }
-  return results
-}
 
 export function sessionIdExists(sessionId: string): boolean {
-  const projectDir = getProjectDir(getOriginalCwd())
+  const projectDir = getProjectDir(getProjectRoot())
   const sessionFile = join(projectDir, `${sessionId}.jsonl`)
   const fs = getFsImplementation()
   try {
@@ -753,7 +733,7 @@ export function getUserType(): string {
 }
 
 function getEntrypoint(): string | undefined {
-  return process.env.CLAUDE_CODE_ENTRYPOINT
+  return process.env.OPENCLAUDE_ENTRYPOINT
 }
 
 export function isCustomTitleEnabled(): boolean {
@@ -771,10 +751,110 @@ export const getProjectDir = memoize((projectDir: string): string => {
 
 let project: Project | null = null
 let cleanupRegistered = false
+/** Held so the subscription can be given up again — see resetProjectForTesting. */
+let unsubscribeSessionSwitch: (() => void) | null = null
+/**
+ * The session the last switch anywhere in this process moved to, and the
+ * project directory it was resolved under.
+ *
+ * Raised in review. `switchSession(id, projectDir)` sets BOTH, and emits only
+ * the id — so a switch that keeps the id and changes the directory would slip
+ * past an id-only guard and leave the pointer aimed at the old directory's
+ * file. The SDK does exactly that: `v2.ts` switches before every turn with
+ * the session's own `_sessionProjectDir`, and `query.ts` with the resolved
+ * transcript dir.
+ */
+let pointerSessionId: string | null = null
+let pointerProjectDir: string | null = null
+
+/**
+ * Follow switchSession with the file pointer.
+ *
+ * `Project.sessionFile` is resolved once and cached per SDK context (see
+ * the accessor on Project: one entry per session id + project directory
+ * (+ cwd in SDK contexts), so overlapping sessions cannot share a
+ * pointer). Every CLI path
+ * that changes the active session resets it by hand immediately
+ * afterwards — sessionRestore.ts, /clear, print.ts all call
+ * resetSessionFilePointer right after switchSession, and its own docstring
+ * says that is when to call it.
+ *
+ * The v2 SDK does not, because it cannot: `unstable_v2_createSession` hands
+ * back a session object and the switch happens inside sendMessage, with no
+ * moment the embedder could hook. So a second session created in one process
+ * went on writing into the FIRST session's file. Its records carried its own
+ * sessionId, so nothing looked wrong until something tried to resume it:
+ * `resolveSessionFilePath` found no file, the resume came back with zero
+ * prior messages, and the conversation was gone.
+ *
+ * Measured in an embedder (2026-09-30): one project directory, one .jsonl,
+ * and inside it three sessions' records — 3979, 917 and 348 — while two of
+ * the three had no file of their own. An interrupt resumed the newest and
+ * silently started from nothing.
+ *
+ * Only on a real change: v2 calls switchSession before EVERY turn with the id
+ * it already has, and resetting the pointer each time would drop buffered
+ * entries and re-resolve the same path for nothing. "The same" means both the
+ * id and the project directory, because both decide the path — and it must
+ * hold for this context AND for the process: the switch is a no-op only when
+ * the switching context's own outgoing identity matches the incoming one
+ * (its deferred startup selections have nowhere to migrate from) and the
+ * last switch anywhere already moved to the same identity. Either
+ * comparison alone is wrong: a process-wide last-switch check suppresses a
+ * second context's real switch to the same id (two overlapping sessions can
+ * share an id in different directories, and the second one's deferred
+ * startup selections still need carrying), while a per-context check alone
+ * misses a fresh context constructed with the target identity already in
+ * place — its outgoing identity then reads as the incoming one even though
+ * the session really moved (e.g. the same id in another directory).
+ */
+function followSessionSwitches(): void {
+  if (unsubscribeSessionSwitch) return
+  pointerSessionId = getSessionId()
+  pointerProjectDir = getSessionProjectDir()
+  unsubscribeSessionSwitch = onSessionSwitch((sessionId, previous) => {
+    // The signal carries the incoming id and the outgoing identity; read
+    // the directory rather than receiving it: switchSession has already
+    // set it by the time it emits.
+    const projectDir = getSessionProjectDir()
+    // A no-op switch for this context: the id and directory are the ones
+    // it already had, so there is nothing to carry across — and the last
+    // switch anywhere already moved here. `switchSession` sets BOTH, so a
+    // switch that keeps the id and changes the directory is a real change:
+    // the SDK does exactly that (v2.ts switches before every turn with
+    // the session's own `_sessionProjectDir`, query.ts with the resolved
+    // transcript dir) and the pointer must follow it.
+    if (
+      sessionId === previous.sessionId &&
+      projectDir === previous.sessionProjectDir &&
+      sessionId === pointerSessionId &&
+      projectDir === pointerProjectDir
+    )
+      return
+    pointerSessionId = sessionId
+    pointerProjectDir = projectDir
+    // The outgoing identity is this context's key before the switch:
+    // the only correct source for the deferred startup selections
+    // migrateStartupMetadata carries across. A global "last written"
+    // key would point at whichever overlapping session wrote last.
+    // The key is the context-aware one (see sessionFileKeyForIdentity):
+    // the CLI's global context omits the cwd, so a switch made while
+    // inside a worktree still reports the established identity.
+    const previousKey = getProject().sessionFileKeyForIdentity(
+      previous.sessionId,
+      previous.sessionProjectDir,
+    )
+    // Lazily re-resolved from the new session id on the next write. An
+    // existing file is appended to, not replaced — a resume lands back in the
+    // conversation it came from.
+    project?.resetSessionFile(previousKey)
+  })
+}
 
 function getProject(): Project {
   if (!project) {
     project = new Project()
+    followSessionSwitches()
 
     // Register flush as a cleanup handler (only once)
     if (!cleanupRegistered) {
@@ -787,7 +867,7 @@ function getProject(): Project {
         // shows the auto-generated firstPrompt instead.
         await project?.flush()
         try {
-          project?.reAppendSessionMetadata()
+          project?.reAppendSessionMetadataOnShutdown()
         } catch {
           // Best-effort — don't let metadata re-append crash the cleanup
         }
@@ -830,81 +910,724 @@ export function resetProjectFlushStateForTesting(): void {
  */
 export function resetProjectForTesting(): void {
   project = null
+  // Give up the switch subscription with the singleton it resets.
+  //
+  // Raised in review. `resetStateForTests()` calls `sessionSwitched.clear()`,
+  // which drops every listener at once. A module that merely remembered "I am
+  // subscribed" would then believe it was still following switches while its
+  // listener was gone, and since test files share one bun process that
+  // silently stops pointer-following for every test that runs afterwards —
+  // failing the switch tests in a full-suite run and nowhere else.
+  //
+  // Unsubscribing and forgetting lets the next getProject() register afresh. A
+  // stale unsubscribe against an already-cleared signal is a no-op, so this
+  // heals the resetStateForTests() case as well as its own.
+  unsubscribeSessionSwitch?.()
+  unsubscribeSessionSwitch = null
+  pointerSessionId = null
+  pointerProjectDir = null
 }
 
 export function setSessionFileForTesting(path: string): void {
   getProject().sessionFile = path
 }
 
-type InternalEventWriter = (
-  eventType: string,
-  payload: Record<string, unknown>,
-  options?: { isCompaction?: boolean; agentId?: string },
-) => Promise<void>
-
 /**
- * Register a CCR v2 internal event writer for transcript persistence.
- * When set, transcript messages are written as internal worker events
- * instead of going through v1 Session Ingress.
+ * The cached transcript file pointer for the current session context,
+ * for testing. Proves a deletion marked while the existence check was in
+ * flight does not resurrect the pointer for the deleted transcript.
  */
-export function setInternalEventWriter(writer: InternalEventWriter): void {
-  getProject().setInternalEventWriter(writer)
-}
-
-type InternalEventReader = () => Promise<
-  { payload: Record<string, unknown>; agent_id?: string }[] | null
->
-
-/**
- * Register a CCR v2 internal event reader for session resume.
- * When set, hydrateFromCCRv2InternalEvents() can fetch foreground and
- * subagent internal events to reconstruct conversation state on reconnection.
- */
-export function setInternalEventReader(
-  reader: InternalEventReader,
-  subagentReader: InternalEventReader,
-): void {
-  getProject().setInternalEventReader(reader)
-  getProject().setInternalSubagentEventReader(subagentReader)
+export function getSessionFileForTesting(): string | null {
+  return getProject().sessionFile
 }
 
 /**
- * Set the remote ingress URL on the current Project for testing.
- * This simulates what hydrateRemoteSession does in production.
+ * Size of the per-context transcript caches (paths + metadata) for testing.
+ * Proves the bound: creating more sessions than MAX_SESSION_CACHE_ENTRIES
+ * must not grow the caches past it.
  */
-export function setRemoteIngressUrlForTesting(url: string): void {
-  getProject().setRemoteIngressUrl(url)
+export function getSessionTranscriptCacheSizeForTesting(): number {
+  return getProject()._sessionTranscriptCacheSize()
 }
 
-const REMOTE_FLUSH_INTERVAL_MS = 10
+/**
+ * Number of dropped-metadata snapshots awaiting restore, for testing.
+ * Proves the bound on the other side: a successful deletion must discard
+ * its snapshot instead of retaining it until the path is recycled.
+ */
+export function getDroppedSessionMetadataSizeForTesting(): number {
+  return getProject()._droppedSessionMetadataSize()
+}
 
-class Project {
-  // Minimal cache for current session only (not all sessions)
-  currentSessionTag: string | undefined
-  currentSessionTitle: string | undefined
-  currentSessionAgentName: string | undefined
-  currentSessionAgentColor: string | undefined
-  currentSessionLastPrompt: string | undefined
-  currentSessionAgentSetting: string | undefined
-  currentSessionMode: 'coordinator' | 'normal' | undefined
-  // Tri-state: undefined = never touched (don't write), null = exited worktree,
+/**
+ * Number of started-session identities retained, for testing. Proves the
+ * bound on the third retained state (see startedSessionKeys): creating
+ * more sessions than MAX_SESSION_CACHE_ENTRIES must not grow it past the
+ * bound, and deleting a transcript must release its identity.
+ */
+export function getStartedSessionKeysSizeForTesting(): number {
+  return getProject()._startedSessionKeysSize()
+}
+
+type SidechainDestination = { path: string; sessionId: UUID }
+
+/**
+ * Session metadata cached for the session active in the current context
+ * only — title, tag, agent, mode, worktree, PR link, goal, branch.
+ *
+ * `Project` is a process-wide singleton, but the session it appends for
+ * is context-scoped (`bootstrap/state.ts`), so these caches must be
+ * scoped to the same identity as `sessionFile` (see `sessionFileKey`).
+ * They were plain process-wide fields: one session's switch cleared
+ * another session's cached title (via `resetSessionFile` →
+ * `clearSessionMetadata`), and the other session's
+ * `reAppendSessionMetadata` then wrote the first session's tag into its
+ * own transcript whenever its own tail held no tag — the same bug class
+ * as #2267, one layer up. Scoping them per context keeps a switch or
+ * reset in one context from touching another's metadata.
+ */
+type SessionMetadata = {
+  tag?: string
+  title?: string
+  agentName?: string
+  agentColor?: string
+  lastPrompt?: string
+  agentSetting?: string
+  mode?: 'coordinator' | 'normal'
+  codeMode?: boolean
+  // Tri-state: absent = never touched (don't write), null = exited worktree,
   // object = currently in worktree. reAppendSessionMetadata writes null so
   // --resume knows the session exited (vs. crashed while inside).
-  currentSessionWorktree: PersistedWorktreeSession | null | undefined
-  currentSessionPrNumber: number | undefined
-  currentSessionPrUrl: string | undefined
-  currentSessionPrRepository: string | undefined
-  currentSessionGoal: GoalStateEntry['goal'] | undefined
-  currentSessionBranch: SessionBranchEntry | undefined
+  worktree?: PersistedWorktreeSession | null
+  prNumber?: number
+  prUrl?: string
+  prRepository?: string
+  goal?: GoalStateEntry['goal']
+  /**
+   * Monotonic sequence of the last goal write cached under this key.
+   * Set alongside `goal` (see currentSessionGoal) and cleared with it, so
+   * the two always travel as a pair — including through
+   * mergeSessionMetadata. Lets shutdown reconcile alias entries for one
+   * transcript last-writer-wins (see reconcileAliasMetadata): the caches
+   * carry no timestamps, so without it a stale active goal from an
+   * earlier alias cannot be told apart from a later clear.
+   */
+  goalSeq?: number
+  /**
+   * Monotonic sequence of the last worktree write cached under this key.
+   * Set alongside `worktree` (see currentSessionWorktree) and cleared
+   * with it, so the two always travel as a pair — including through
+   * mergeSessionMetadata. Lets shutdown reconcile alias entries for one
+   * transcript last-writer-wins (see reconcileAliasMetadata): the caches
+   * carry no timestamps, so without it a stale worktree object from an
+   * earlier alias cannot be told apart from a later exit (null) — and
+   * the merge would follow sessionFiles order instead of write order,
+   * resurrecting the worktree after the exit.
+   */
+  worktreeSeq?: number
+  branch?: SessionBranchEntry
+}
 
-  sessionFile: string | null = null
-  // Entries buffered while sessionFile is null. Flushed by materializeSessionFile
-  // on the first user/assistant message — prevents metadata-only session files.
-  private pendingEntries: Entry[] = []
-  private remoteIngressUrl: string | null = null
-  private internalEventWriter: InternalEventWriter | null = null
-  private internalEventReader: InternalEventReader | null = null
-  private internalSubagentEventReader: InternalEventReader | null = null
+/**
+ * Merge a saved metadata snapshot with a newer live entry for the same
+ * session. The live entry's defined fields win — a concurrent update is
+ * fresher — and the saved entry fills in the fields the live one lacks
+ * (a title/tag cached before the entry was recreated). `undefined` never
+ * clobbers a saved field: setSessionMetadataField deletes a field instead
+ * of storing undefined. `null` is a real value (worktree: exited) and wins
+ * like any other defined field.
+ */
+function mergeSessionMetadata(
+  saved: SessionMetadata,
+  current: SessionMetadata,
+): SessionMetadata {
+  const merged: SessionMetadata = { ...saved }
+  for (const field of Object.keys(current) as Array<keyof SessionMetadata>) {
+    const value = current[field]
+    if (value !== undefined) merged[field] = value as never
+  }
+  return merged
+}
+
+/**
+ * Identity of the transcript `getTranscriptPath()` derives for one
+ * session: the session id, the project directory, and the cwd it falls
+ * back to. All three are context-scoped, so two overlapping SDK
+ * sessions — and the same id resumed in two directories — never share
+ * a cache entry. The same triple always derives the same path, so a
+ * missed reset (e.g. the same-id switch v2 makes before every turn)
+ * can only reuse the correct path.
+ *
+ * This is the SDK form of the key. The CLI's global context omits the
+ * cwd (see `Project.sessionFileKeyForIdentity`): its cwd is mutable
+ * within one conversation, so keying on it would hide an established
+ * pointer and its metadata behind a worktree cwd change (#2489).
+ */
+function sessionFileKeyFor(
+  sessionId: SessionId,
+  projectDir: string | null,
+  cwd: string,
+): string {
+  return `${sessionId}\0${projectDir ?? ''}\0${cwd}`
+}
+
+/**
+ * Split a cache key back into its identity components: session id,
+ * project directory (null when the key carries none), and — for SDK
+ * keys — the destination cwd (null for global keys, which carry none).
+ */
+function splitSessionFileKey(key: string): {
+  sessionId: string
+  projectDir: string | null
+  cwd: string | null
+} {
+  const parts = key.split('\0')
+  return {
+    sessionId: parts[0] ?? '',
+    projectDir: parts[1] ? parts[1] : null,
+    cwd: parts[2] ?? null,
+  }
+}
+
+class Project {
+  // Minimal cache for current session only (not all sessions) — one entry
+  // per context identity (see sessionFileKey), never shared across sessions.
+  private sessionMetadata = new Map<string, SessionMetadata>()
+
+  /** Metadata for the session active in the current context, if any. */
+  private metadataForRead(): SessionMetadata | undefined {
+    const key = this.sessionFileKey()
+    const entry = this.sessionMetadata.get(key)
+    if (entry) {
+      // Touch so the bounded cache evicts least-recently-used entries first.
+      this.sessionMetadata.delete(key)
+      this.sessionMetadata.set(key, entry)
+    }
+    return entry
+  }
+
+  /**
+   * True when the current context's session has an established transcript
+   * on disk even though its cached pointer was evicted (see
+   * restoreEvictedSessionFile): the file's existence is the same
+   * established-start evidence the pointer is. A deleted mark means the
+   * transcript is being removed, so it does not count.
+   */
+  private hasEstablishedTranscript(): boolean {
+    const transcriptPath = resolvePath(getTranscriptPath())
+    return (
+      !this.isDeletedSessionFile(transcriptPath) &&
+      existsSync(transcriptPath)
+    )
+  }
+
+  /** Metadata for the session active in the current context, creating it. */
+  private metadataForWrite(): SessionMetadata {
+    const key = this.sessionFileKey()
+    let entry = this.sessionMetadata.get(key)
+    if (entry) {
+      this.sessionMetadata.delete(key)
+    } else {
+      entry = {}
+    }
+    this.sessionMetadata.set(key, entry)
+    // A metadata write for an identity with an established pointer is a
+    // live session re-caching after eviction: boundSessionCaches evicted
+    // its started identity with the metadata, so re-mark it — otherwise
+    // a later switch would treat it as provisional and migrate these
+    // fields into the next session. The pointer itself may have been
+    // evicted too; an existing transcript on disk is the same evidence
+    // of an established session, so re-mark then as well. A provisional
+    // identity has neither a pointer nor a transcript, so deferred
+    // startup selections still migrate. The disk check runs only when
+    // the pointer is gone, so the common path pays no extra stat.
+    if (this.sessionFiles.has(key) || this.hasEstablishedTranscript()) {
+      this.markSessionStarted(key)
+    }
+    this.boundSessionCaches()
+    return entry
+  }
+
+  /**
+   * Move deferred startup selections (title, agent setting, worktree)
+   * cached under a previous session identity into the current context's
+   * entry.
+   *
+   * They are cached before --continue/--resume chooses a transcript,
+   * under the startup session's identity; the switch (or regenerate)
+   * that picks the resumed session changes the key, so without this
+   * carry `resetSessionFile`'s startup preservation below would read an
+   * empty entry and drop them. `previousKey` is the outgoing identity
+   * the switch itself reports (see onSessionSwitch): under overlap it
+   * is the only correct source — a global "last written" key would
+   * point at whichever overlapping session wrote last, and moving from
+   * it would steal that session's title. Only before this context's
+   * session has started: once a session is established its metadata
+   * belongs to it and must never migrate to another session. The source
+   * must be a key whose session has not started either: without that,
+   * a switch away from a live session would move its title/agent/
+   * worktree into the new one — and delete them from its own entry,
+   * since this is a move. Null when the reset follows no switch
+   * (explicit reset, deletion): there is nothing to carry.
+   */
+  private migrateStartupMetadata(previousKey: string | null): void {
+    if (this.hasStartedSessionInCurrentContext()) return
+    const currentKey = this.sessionFileKey()
+    if (previousKey === null || previousKey === currentKey) return
+    if (this.startedSessionKeys.has(previousKey)) return
+    const previous = this.sessionMetadata.get(previousKey)
+    if (!previous) return
+    const current = this.metadataForWrite()
+    // Fill only fields this context does not already have; a value cached
+    // under this identity already is the newer word for it.
+    if (current.title === undefined && previous.title !== undefined) {
+      current.title = previous.title
+    }
+    if (
+      current.agentSetting === undefined &&
+      previous.agentSetting !== undefined
+    ) {
+      current.agentSetting = previous.agentSetting
+    }
+    if (current.worktree === undefined && previous.worktree !== undefined) {
+      current.worktree = previous.worktree
+      if (previous.worktreeSeq !== undefined) {
+        current.worktreeSeq = previous.worktreeSeq
+      }
+    }
+    // Move, don't copy: the selections now belong to the resumed session.
+    delete previous.title
+    delete previous.agentSetting
+    delete previous.worktree
+    delete previous.worktreeSeq
+    if (Object.keys(previous).length === 0) {
+      this.sessionMetadata.delete(previousKey)
+    }
+  }
+
+  private setSessionMetadataField<K extends keyof SessionMetadata>(
+    field: K,
+    value: SessionMetadata[K] | undefined,
+  ): void {
+    if (value === undefined) {
+      const key = this.sessionFileKey()
+      const entry = this.sessionMetadata.get(key)
+      if (!entry) return
+      delete entry[field]
+      if (Object.keys(entry).length === 0) this.sessionMetadata.delete(key)
+      return
+    }
+    this.metadataForWrite()[field] = value
+  }
+
+  /** Metadata entry for an explicit cache key, without creating it. */
+  private metadataEntryForKey(key: string): SessionMetadata | undefined {
+    const entry = this.sessionMetadata.get(key)
+    if (entry) {
+      // Touch so the bounded cache evicts least-recently-used entries first.
+      this.sessionMetadata.delete(key)
+      this.sessionMetadata.set(key, entry)
+    }
+    return entry
+  }
+
+  /**
+   * Metadata entry for an explicit cache key, creating it. Mirrors
+   * metadataForWrite: an identity with an established pointer or an
+   * existing transcript is a live session re-caching after eviction, so
+   * it is re-marked started.
+   */
+  private metadataForWriteForKey(key: string): SessionMetadata {
+    let entry = this.sessionMetadata.get(key)
+    if (entry) {
+      this.sessionMetadata.delete(key)
+    } else {
+      entry = {}
+    }
+    this.sessionMetadata.set(key, entry)
+    const transcriptPath = this.transcriptPathForKey(key)
+    if (
+      this.sessionFiles.has(key) ||
+      (!this.isDeletedSessionFile(transcriptPath) &&
+        existsSync(transcriptPath))
+    ) {
+      this.markSessionStarted(key)
+    }
+    this.boundSessionCaches()
+    return entry
+  }
+
+  /** Set one metadata field under an explicit cache key. */
+  private setSessionMetadataFieldForKey<K extends keyof SessionMetadata>(
+    key: string,
+    field: K,
+    value: SessionMetadata[K] | undefined,
+  ): void {
+    if (value === undefined) {
+      const entry = this.sessionMetadata.get(key)
+      if (!entry) return
+      delete entry[field]
+      if (Object.keys(entry).length === 0) this.sessionMetadata.delete(key)
+      return
+    }
+    this.metadataForWriteForKey(key)[field] = value
+  }
+
+  get currentSessionTag(): string | undefined {
+    return this.metadataForRead()?.tag
+  }
+  set currentSessionTag(tag: string | undefined) {
+    this.setSessionMetadataField('tag', tag)
+  }
+  get currentSessionTitle(): string | undefined {
+    return this.metadataForRead()?.title
+  }
+  set currentSessionTitle(title: string | undefined) {
+    this.setSessionMetadataField('title', title)
+  }
+  get currentSessionAgentName(): string | undefined {
+    return this.metadataForRead()?.agentName
+  }
+  set currentSessionAgentName(agentName: string | undefined) {
+    this.setSessionMetadataField('agentName', agentName)
+  }
+  get currentSessionAgentColor(): string | undefined {
+    return this.metadataForRead()?.agentColor
+  }
+  set currentSessionAgentColor(agentColor: string | undefined) {
+    this.setSessionMetadataField('agentColor', agentColor)
+  }
+  get currentSessionLastPrompt(): string | undefined {
+    return this.metadataForRead()?.lastPrompt
+  }
+  set currentSessionLastPrompt(lastPrompt: string | undefined) {
+    this.setSessionMetadataField('lastPrompt', lastPrompt)
+  }
+  get currentSessionAgentSetting(): string | undefined {
+    return this.metadataForRead()?.agentSetting
+  }
+  set currentSessionAgentSetting(agentSetting: string | undefined) {
+    this.setSessionMetadataField('agentSetting', agentSetting)
+  }
+  get currentSessionMode(): 'coordinator' | 'normal' | undefined {
+    return this.metadataForRead()?.mode
+  }
+  set currentSessionMode(mode: 'coordinator' | 'normal' | undefined) {
+    this.setSessionMetadataField('mode', mode)
+  }
+  get currentSessionCodeMode(): boolean | undefined {
+    return this.metadataForRead()?.codeMode
+  }
+  set currentSessionCodeMode(codeMode: boolean | undefined) {
+    this.setSessionMetadataField('codeMode', codeMode)
+  }
+  get currentSessionWorktree(): PersistedWorktreeSession | null | undefined {
+    return this.metadataForRead()?.worktree
+  }
+  set currentSessionWorktree(
+    worktree: PersistedWorktreeSession | null | undefined,
+  ) {
+    this.setSessionMetadataField('worktree', worktree)
+    // Order stamp for the worktree write (see `worktreeSeq`): an exit
+    // (null) is a real value and gets a stamp like any other write;
+    // deleting the field (undefined) drops its stamp with it, so a stale
+    // sequence can never outrank a live worktree state in
+    // reconcileAliasMetadata.
+    const entry = this.sessionMetadata.get(this.sessionFileKey())
+    if (!entry) return
+    if (worktree === undefined) delete entry.worktreeSeq
+    else entry.worktreeSeq = ++this.worktreeWriteSeq
+  }
+  get currentSessionPrNumber(): number | undefined {
+    return this.metadataForRead()?.prNumber
+  }
+  set currentSessionPrNumber(prNumber: number | undefined) {
+    this.setSessionMetadataField('prNumber', prNumber)
+  }
+  get currentSessionPrUrl(): string | undefined {
+    return this.metadataForRead()?.prUrl
+  }
+  set currentSessionPrUrl(prUrl: string | undefined) {
+    this.setSessionMetadataField('prUrl', prUrl)
+  }
+  get currentSessionPrRepository(): string | undefined {
+    return this.metadataForRead()?.prRepository
+  }
+  set currentSessionPrRepository(prRepository: string | undefined) {
+    this.setSessionMetadataField('prRepository', prRepository)
+  }
+  get currentSessionGoal(): GoalStateEntry['goal'] | undefined {
+    return this.metadataForRead()?.goal
+  }
+  set currentSessionGoal(goal: GoalStateEntry['goal'] | undefined) {
+    this.setSessionMetadataField('goal', goal)
+    // Order stamp for the goal write (see `goalSeq`): a clear (null) is a
+    // real value and gets a stamp like any other write; deleting the field
+    // (undefined) drops its stamp with it, so a stale sequence can never
+    // outrank a live goal in reconcileAliasMetadata.
+    const entry = this.sessionMetadata.get(this.sessionFileKey())
+    if (!entry) return
+    if (goal === undefined) delete entry.goalSeq
+    else entry.goalSeq = ++this.goalWriteSeq
+  }
+  get currentSessionBranch(): SessionBranchEntry | undefined {
+    return this.metadataForRead()?.branch
+  }
+  set currentSessionBranch(branch: SessionBranchEntry | undefined) {
+    this.setSessionMetadataField('branch', branch)
+  }
+
+  /**
+   * Cached transcript path for the session active in the current context.
+   *
+   * `Project` is a process-wide singleton, but the session it appends for
+   * is context-scoped: each SDK session runs its turns inside its own
+   * `AsyncLocalStorage` context (`bootstrap/state.ts`), and two sessions
+   * can overlap in one process. A single cached pointer let one session's
+   * switch resolve the pointer to its own file and the other session's
+   * in-flight append follow it — the `isCurrentSession` check still
+   * passed, because the id really is that session's in its own context —
+   * so records landed in the wrong transcript (#2267).
+   *
+   * The pointer is therefore cached per context identity (see
+   * `sessionFileKey`), not per process: a switch or reset in one context
+   * only ever touches that context's entry, and an in-flight turn keeps
+   * resolving to its own file. Reads and writes go through this accessor
+   * so every existing call site becomes context-scoped with no other
+   * change; the CLI's process-global session is just the context with no
+   * SDK store, so its behavior is unchanged.
+   */
+  get sessionFile(): string | null {
+    const key = this.sessionFileKey()
+    const path = this.sessionFiles.get(key)
+    if (path === undefined) return null
+    // Touch so the bounded cache evicts least-recently-used entries first.
+    this.sessionFiles.delete(key)
+    this.sessionFiles.set(key, path)
+    return path
+  }
+
+  set sessionFile(path: string | null) {
+    this.setSessionFileForKey(this.sessionFileKey(), path)
+  }
+
+  /**
+   * Set the cached transcript path under an explicit cache key, for
+   * callers that captured the identity before an await (see appendEntry):
+   * the ambient key after the await may name a different session.
+   */
+  private setSessionFileForKey(key: string, path: string | null): void {
+    if (path === null) {
+      this.sessionFiles.delete(key)
+    } else {
+      this.sessionFiles.delete(key)
+      this.sessionFiles.set(key, path)
+      this.boundSessionCaches()
+    }
+  }
+
+  // One cached path per context identity. Entries are dropped with their
+  // context's reset and with the singleton (resetProjectForTesting) — but
+  // a closed SDK session gets neither: neither v2 nor query close() touches
+  // sessionStorage, so without a bound the map would keep one entry per
+  // session a long-running host ever materialized. Cap both per-context
+  // caches (paths + metadata, same identity) and evict least-recently-used
+  // entries; eviction is safe because a path is always re-derived from
+  // its context identity (getTranscriptPath) and title/tag refresh from
+  // the transcript tail on re-append.
+  private sessionFiles = new Map<string, string>()
+
+  // First key computed per SDK context object, per base identity
+  // (session id + project directory). Pins an established SDK
+  // destination across the Enter/ExitWorktree cwd changes of its own
+  // turn (see sessionFileKeyForIdentity); the WeakMap releases the memo
+  // with the context, so it retains nothing past the turn (#2489).
+  private sdkSessionFileKeyMemo = new WeakMap<object, Map<string, string>>()
+
+  // Monotonic counter stamping goal writes (see `goalSeq` on
+  // SessionMetadata). Process-wide: only the relative order of writes
+  // in this process matters for alias reconciliation at shutdown.
+  private goalWriteSeq = 0
+
+  // Monotonic counter stamping worktree writes (see `worktreeSeq` on
+  // SessionMetadata). Same rule as goalWriteSeq: only the relative
+  // order of writes in this process matters.
+  private worktreeWriteSeq = 0
+
+  // Bound for the per-context transcript caches, matching the LRU default
+  // in conversationCache. Far above any realistic count of overlapping
+  // live sessions; eviction only ever drops long-idle contexts.
+  private readonly MAX_SESSION_CACHE_ENTRIES = 100
+
+  /** Evict least-recently-used entries past the bound, from all three caches. */
+  private boundSessionCaches(): void {
+    while (this.sessionFiles.size > this.MAX_SESSION_CACHE_ENTRIES) {
+      const oldest = this.sessionFiles.keys().next().value
+      if (oldest === undefined) return
+      this.sessionFiles.delete(oldest)
+      this.sessionMetadata.delete(oldest)
+    }
+    while (this.sessionMetadata.size > this.MAX_SESSION_CACHE_ENTRIES) {
+      const oldest = this.sessionMetadata.keys().next().value
+      if (oldest === undefined) return
+      this.sessionMetadata.delete(oldest)
+      this.sessionFiles.delete(oldest)
+      // The started guard protects this entry's metadata from migrating;
+      // dropping the guard without the metadata would let a later switch
+      // move it into another session, so they are evicted together.
+      this.startedSessionKeys.delete(oldest)
+    }
+    while (this.startedSessionKeys.size > this.MAX_SESSION_CACHE_ENTRIES) {
+      const oldest = this.startedSessionKeys.keys().next().value
+      if (oldest === undefined) return
+      this.startedSessionKeys.delete(oldest)
+      // Same pairing in the other direction: the guard and the metadata
+      // it protects are evicted together, so an evicted identity can
+      // never migrate fields it still has cached.
+      this.sessionMetadata.delete(oldest)
+    }
+  }
+
+  /** @internal Size of the per-context transcript caches, for testing. */
+  _sessionTranscriptCacheSize(): number {
+    return Math.max(
+      this.sessionFiles.size,
+      this.sessionMetadata.size,
+      this.startedSessionKeys.size,
+    )
+  }
+
+  /** @internal Number of dropped metadata snapshots awaiting restore, for testing. */
+  _droppedSessionMetadataSize(): number {
+    return this.droppedSessionMetadata.size
+  }
+
+  /** @internal Number of started-session identities retained, for testing. */
+  _startedSessionKeysSize(): number {
+    return this.startedSessionKeys.size
+  }
+
+  /**
+   * Cache key for a session identity as the current context sees it.
+   *
+   * In the CLI's global context the key is the session id + project
+   * directory only: the CLI is one conversation at a time, and its cwd
+   * moves — EnterWorktreeTool, resume's worktree restore — without
+   * changing the session, so keying on the cwd hides an established
+   * pointer and its metadata behind the new cwd and splits the
+   * conversation across two transcripts (#2489). A fresh session still
+   * derives its path from the current cwd at materialization; only an
+   * established identity is pinned to its session + project directory.
+   *
+   * In an SDK context the key keeps the cwd: two sessions may share an
+   * id with no project directory in different working directories, and
+   * those are genuinely separate destinations. An SDK session's cwd is
+   * stable for its life (a fresh context per turn, from the session's
+   * own cwd), so it never hides an established pointer the way the
+   * CLI's does.
+   */
+  sessionFileKeyForIdentity(
+    sessionId: SessionId,
+    projectDir: string | null,
+  ): string {
+    const ctx = getSdkContext()
+    if (ctx === undefined) {
+      return `${sessionId}\0${projectDir ?? ''}`
+    }
+    // The SDK context object identifies one turn of one session, and its
+    // originalCwd is mutable within that turn: EnterWorktreeTool changes
+    // it without changing the session. The first key computed in the turn
+    // pins the destination; later computations in the same turn keep it,
+    // so an established pointer and its metadata stay reachable across
+    // Enter/ExitWorktree. A fresh context (a new turn, or a different
+    // session) derives afresh, so genuinely different same-id SDK
+    // destinations in different cwds keep their own keys (#2489).
+    const base = `${sessionId}\0${projectDir ?? ''}`
+    let memo = this.sdkSessionFileKeyMemo.get(ctx)
+    if (!memo) {
+      memo = new Map()
+      this.sdkSessionFileKeyMemo.set(ctx, memo)
+    }
+    const pinned = memo.get(base)
+    if (pinned !== undefined) return pinned
+    const key = sessionFileKeyFor(sessionId, projectDir, getOriginalCwd())
+    memo.set(base, key)
+    return key
+  }
+
+  /**
+   * Transcript path a cache key names: the same derivation
+   * getTranscriptPath() uses, with the key's own cwd instead of the live
+   * one, so a key still names its transcript after the cwd moved.
+   */
+  private transcriptPathForKey(key: string): string {
+    const { sessionId, projectDir, cwd } = splitSessionFileKey(key)
+    return join(
+      projectDir ?? getProjectDir(cwd ?? getOriginalCwd()),
+      `${sessionId}.jsonl`,
+    )
+  }
+
+  /** Identity of the transcript `getTranscriptPath()` derives in this context (see sessionFileKeyForIdentity). */
+  private sessionFileKey(): string {
+    return this.sessionFileKeyForIdentity(
+      getSessionId(),
+      getSessionProjectDir(),
+    )
+  }
+  // Which context identities have started a session in this process: a
+  // key joins when its session materializes, or when a reset moves away
+  // from its established pointer. Per key, not per process — one
+  // overlapping SDK session materializing must not make a second
+  // context's deferred startup selections look already started (see
+  // migrateStartupMetadata). A conversation can start without a file
+  // when persistence is disabled.
+  //
+  // A Map, not a Set, so the started state shares the caches' LRU bound
+  // (see boundSessionCaches): closing sessions, deleting transcripts,
+  // and evicting caches release keys instead of retaining one per
+  // session a long-running host ever materialized (#2489).
+  private startedSessionKeys = new Map<string, true>()
+
+  /** True when the session for the current context has started. */
+  private hasStartedSessionInCurrentContext(): boolean {
+    const key = this.sessionFileKey()
+    if (!this.startedSessionKeys.has(key)) return false
+    // Touch so the bounded cache evicts least-recently-used entries first.
+    this.startedSessionKeys.delete(key)
+    this.startedSessionKeys.set(key, true)
+    return true
+  }
+
+  /**
+   * Mark one session identity started, refreshing its recency in the
+   * bounded started-state cache (see boundSessionCaches).
+   */
+  private markSessionStarted(key: string): void {
+    this.startedSessionKeys.delete(key)
+    this.startedSessionKeys.set(key, true)
+    this.boundSessionCaches()
+  }
+
+  /**
+   * Mark the session for the current context as started.
+   *
+   * Adopting a resumed transcript binds its pointer without recording a
+   * conversation message, so without this the session still looks
+   * unstarted: a later switch would treat it as a provisional identity
+   * and migrateStartupMetadata would move its title, agent setting, and
+   * worktree into the new session. An adopted session is established —
+   * its file already exists on disk — so it counts as started.
+   */
+  markCurrentSessionStarted(): void {
+    this.markSessionStarted(this.sessionFileKey())
+  }
+  // Entries buffered while sessionFile is null, keyed by their transcript path
+  // (session ID and project directory). Flushed on that destination's first
+  // user/assistant message — prevents metadata-only session files without
+  // letting one session's buffer leak into another's transcript. Keyed rather
+  // than a single slot: a switch away and back must not lose them.
+  private pendingEntries = new Map<string, Entry[]>()
   private pendingWriteCount: number = 0
   private flushResolvers: Array<() => void> = []
   // Appends and complete-file rewrites share one per-file operation queue.
@@ -1028,6 +1751,7 @@ class Project {
     filePath: string,
     data: string,
   ): Promise<void> {
+    if (this.isDeletedSessionFile(filePath)) return
     transcriptRewriteHooksForTesting.beforeFileAppend?.(filePath)
     await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
     await withTranscriptFileLock(filePath, async signal => {
@@ -1093,6 +1817,7 @@ class Project {
   ): Promise<void> {
     const earlierDirectAppends = this.pendingDirectAppends.get(filePath)
     if (earlierDirectAppends) await Promise.all(earlierDirectAppends)
+    if (this.isDeletedSessionFile(filePath)) return
     await withTranscriptFileLock(filePath, signal => rewrite(signal))
     transcriptRewriteHooksForTesting.beforeBarrierRelease?.(filePath)
   }
@@ -1227,9 +1952,110 @@ class Project {
     )
   }
 
-  resetSessionFile(): void {
+  /**
+   * Reset the session file pointer after switchSession/regenerateSessionId.
+   * `previousKey` is the outgoing context's cache key, reported by the
+   * switch itself: deferred startup selections cached under it are
+   * carried into the new session (see migrateStartupMetadata). Null
+   * when the reset follows no switch (explicit reset, deletion) — there
+   * is nothing to carry.
+   */
+  resetSessionFile(previousKey: string | null = null): void {
+    // Startup selections are cached before --continue/--resume chooses a
+    // transcript. Keep only those deferred fields through its switch and
+    // explicit reset.
+    if (this.sessionFile !== null) {
+      this.markSessionStarted(this.sessionFileKey())
+    }
+    // The selections were cached under the startup session's identity;
+    // carry them into this context before preserving them below.
+    if (!this.hasStartedSessionInCurrentContext()) {
+      this.migrateStartupMetadata(previousKey)
+    }
+    const startupMetadata = !this.hasStartedSessionInCurrentContext()
+      ? {
+          title: this.currentSessionTitle,
+          agentSetting: this.currentSessionAgentSetting,
+          codeMode: this.currentSessionCodeMode,
+          worktree: this.currentSessionWorktree,
+          worktreeSeq: this.sessionMetadata.get(this.sessionFileKey())
+            ?.worktreeSeq,
+        }
+      : undefined
     this.sessionFile = null
-    this.pendingEntries = []
+    // The "current session only" metadata caches must not survive the move to
+    // another session: reAppendSessionMetadata would otherwise write them into
+    // the next session's transcript. They are scoped per context (see the
+    // accessors on Project), so clearing here drops only this context's
+    // entry — another overlapping session's cached title/tag is untouched.
+    // The CLI already paired resetSessionFilePointer with
+    // clearSessionMetadata() by hand (see REPL.tsx); doing it here makes the
+    // SDK path follow the same rule, since it has no restoreSessionMetadata
+    // call to put them back.
+    //
+    // Once this context's session has started, that rule no longer needs the clear: the
+    // incoming session's own entry belongs to it, and clearing here would
+    // drop a returning session's cached title on every turn switch — if the
+    // title has fallen outside the transcript tail, the next write cannot
+    // re-append it. Another session's metadata lives under its own key and
+    // cannot leak into this session's transcript. So the clear (and the
+    // startup restore with it) runs only before this context's session has started,
+    // where it drops stale pre-startup fields before the deferred selections
+    // are restored. CLI resume flows that want a clean cache clear explicitly
+    // (see REPL.tsx) and are unaffected.
+    if (!this.hasStartedSessionInCurrentContext()) {
+      this.clearSessionMetadata()
+      if (startupMetadata) {
+        this.currentSessionTitle = startupMetadata.title
+        this.currentSessionAgentSetting = startupMetadata.agentSetting
+        this.currentSessionCodeMode = startupMetadata.codeMode
+        this.currentSessionWorktree = startupMetadata.worktree
+        // The restore re-asserts a value cached before the switch: keep
+        // its original write order instead of the setter's fresh stamp,
+        // so a stale startup worktree cannot outrank a later exit from
+        // another alias (see `worktreeSeq`).
+        const restored = this.sessionMetadata.get(this.sessionFileKey())
+        if (
+          restored &&
+          startupMetadata.worktree !== undefined &&
+          startupMetadata.worktreeSeq !== undefined
+        ) {
+          restored.worktreeSeq = startupMetadata.worktreeSeq
+        }
+      }
+    }
+    // Buffered entries are deliberately NOT dropped: they belong to the
+    // session that recorded them and are flushed when THAT session
+    // materializes. A switch away and back must keep them.
+  }
+
+  /** Drops the "current session only" metadata caches for this context. */
+  clearSessionMetadata(): void {
+    this.sessionMetadata.delete(this.sessionFileKey())
+  }
+
+  /**
+   * Restore the cached file pointer for the current context when it was
+   * dropped while the transcript still exists on disk — the same rule
+   * appendEntry applies (see there): LRU eviction (boundSessionCaches)
+   * drops long-idle contexts, and a switch drops it too. A deleted mark
+   * or a missing file means there is nothing to re-stamp into; an
+   * existing transcript re-derives its pointer instead. No new file is
+   * created: the pointer is only restored, never resolved for a path
+   * that does not exist yet. Sync, like reAppendSessionMetadata itself:
+   * the async transcriptExists check appendEntry uses is not available
+   * here, and existsSync is the same existence test
+   * restoreSessionWrites already uses.
+   */
+  private restoreEvictedSessionFile(): void {
+    if (this.sessionFile !== null) return
+    const pendingPath = resolvePath(getTranscriptPath())
+    if (
+      !this.isDeletedSessionFile(pendingPath) &&
+      existsSync(pendingPath)
+    ) {
+      this.sessionFile = pendingPath
+    }
   }
 
   /**
@@ -1261,14 +2087,53 @@ class Project {
    * external-writer concern — their caches are authoritative.
    */
   reAppendSessionMetadata(skipTitleRefresh = false): void {
-    if (!this.sessionFile) return
+    // Persistence disabled means no transcript writes at all. Without
+    // this, restoreEvictedSessionFile below would resurrect the pointer
+    // for an existing transcript and the appends would write last-prompt
+    // and the rest into it despite --no-session-persistence — bypassing
+    // the per-entry guard appendEntry applies, because this writes
+    // through appendEntryToFile directly. materializeSessionFile already
+    // returns early under the same policy; the exit-cleanup and
+    // compaction callers reach here without that guard.
+    if (this.shouldSkipPersistence()) return
+    if (!this.sessionFile) this.restoreEvictedSessionFile()
+    const sessionFile = this.sessionFile
+    if (!sessionFile) return
     const sessionId = getSessionId() as UUID
     if (!sessionId) return
+    this.reAppendSessionMetadataForKey(
+      this.sessionFileKey(),
+      sessionFile,
+      sessionId,
+      skipTitleRefresh,
+    )
+  }
 
+  /**
+   * Re-append cached session metadata for one explicit cache key, with
+   * that key's own session id. The ambient reAppendSessionMetadata
+   * delegates to this for the current context; the shutdown cleanup
+   * calls it once per retained transcript after its async context has
+   * ended (#2489). Same serializer and field rules in both cases.
+   *
+   * `entryOverride` is the shutdown-reconciled metadata for several
+   * alias keys of one transcript (see reconcileAliasMetadata): the stamp
+   * uses it instead of the single key's entry. The title/tag tail
+   * refresh below still runs against it, and still writes back into
+   * that key's cache — the merged values are the file's authoritative
+   * ones for this transcript.
+   */
+  private reAppendSessionMetadataForKey(
+    key: string,
+    sessionFile: string,
+    sessionId: UUID,
+    skipTitleRefresh = false,
+    entryOverride?: SessionMetadata,
+  ): void {
     // One sync tail read to refresh SDK-mutable fields. Same
     // LITE_READ_BUF_SIZE window readLiteMetadata uses. Empty string on
     // failure → extract returns null → cache is the only source of truth.
-    const tail = readFileTailSync(this.sessionFile)
+    const tail = readFileTailSync(sessionFile)
 
     // Absorb any fresher SDK-written title/tag into our cache. If the SDK
     // wrote while we had the session open, our cache is stale — the tail
@@ -1278,6 +2143,9 @@ class Project {
     // Filter with startsWith to match only top-level JSONL entries (col 0)
     // and not "type":"tag" appearing inside a nested tool_use input that
     // happens to be JSON-serialized into a message.
+    const entry = entryOverride ?? this.metadataEntryForKey(key)
+    let title = entry?.title
+    let tag = entry?.tag
     const tailLines = tail.split('\n')
     if (!skipTitleRefresh) {
       const titleLine = tailLines.findLast(l =>
@@ -1290,7 +2158,8 @@ class Project {
         // external writer with customTitle:"" should clear the cache so the
         // re-append below skips it (instead of resurrecting a stale title).
         if (tailTitle !== undefined) {
-          this.currentSessionTitle = tailTitle || undefined
+          title = tailTitle || undefined
+          this.setSessionMetadataFieldForKey(key, 'title', title)
         }
       }
     }
@@ -1299,105 +2168,266 @@ class Project {
       const tailTag = extractLastJsonStringField(tagLine, 'tag')
       // Same: tagSession(id, null) writes `tag:""` to clear.
       if (tailTag !== undefined) {
-        this.currentSessionTag = tailTag || undefined
+        tag = tailTag || undefined
+        this.setSessionMetadataFieldForKey(key, 'tag', tag)
       }
     }
 
     // lastPrompt is re-appended so readLiteMetadata can show what the
     // user was most recently doing. Written first so customTitle/tag/etc
     // land closer to EOF (they're the more critical fields for tail reads).
-    if (this.currentSessionLastPrompt) {
-      appendEntryToFile(this.sessionFile, {
+    if (entry?.lastPrompt) {
+      appendEntryToFile(sessionFile, {
         type: 'last-prompt',
-        lastPrompt: this.currentSessionLastPrompt,
+        lastPrompt: entry.lastPrompt,
+        sessionId,
+      })
+    }
+    if (entry?.codeMode !== undefined) {
+      appendEntryToFile(sessionFile, {
+        type: 'code-mode',
+        codeMode: entry.codeMode,
         sessionId,
       })
     }
     // Unconditional: cache was refreshed from tail above; re-append keeps
     // the entry at EOF so compaction-pushed content doesn't evict it.
-    if (this.currentSessionTitle) {
-      appendEntryToFile(this.sessionFile, {
+    if (title) {
+      appendEntryToFile(sessionFile, {
         type: 'custom-title',
-        customTitle: this.currentSessionTitle,
+        customTitle: title,
         sessionId,
       })
     }
-    if (this.currentSessionTag) {
-      appendEntryToFile(this.sessionFile, {
+    if (tag) {
+      appendEntryToFile(sessionFile, {
         type: 'tag',
-        tag: this.currentSessionTag,
+        tag,
         sessionId,
       })
     }
-    if (this.currentSessionAgentName) {
-      appendEntryToFile(this.sessionFile, {
+    if (entry?.agentName) {
+      appendEntryToFile(sessionFile, {
         type: 'agent-name',
-        agentName: this.currentSessionAgentName,
+        agentName: entry.agentName,
         sessionId,
       })
     }
-    if (this.currentSessionAgentColor) {
-      appendEntryToFile(this.sessionFile, {
+    if (entry?.agentColor) {
+      appendEntryToFile(sessionFile, {
         type: 'agent-color',
-        agentColor: this.currentSessionAgentColor,
+        agentColor: entry.agentColor,
         sessionId,
       })
     }
-    if (this.currentSessionAgentSetting) {
-      appendEntryToFile(this.sessionFile, {
+    if (entry?.agentSetting) {
+      appendEntryToFile(sessionFile, {
         type: 'agent-setting',
-        agentSetting: this.currentSessionAgentSetting,
+        agentSetting: entry.agentSetting,
         sessionId,
       })
     }
-    if (this.currentSessionMode) {
-      appendEntryToFile(this.sessionFile, {
+    if (entry?.mode) {
+      appendEntryToFile(sessionFile, {
         type: 'mode',
-        mode: this.currentSessionMode,
+        mode: entry.mode,
         sessionId,
       })
     }
-    if (this.currentSessionWorktree !== undefined) {
-      appendEntryToFile(this.sessionFile, {
+    if (entry?.worktree !== undefined) {
+      appendEntryToFile(sessionFile, {
         type: 'worktree-state',
-        worktreeSession: this.currentSessionWorktree,
+        worktreeSession: entry.worktree,
         sessionId,
       })
     }
     if (
-      this.currentSessionPrNumber !== undefined &&
-      this.currentSessionPrUrl &&
-      this.currentSessionPrRepository
+      entry?.prNumber !== undefined &&
+      entry.prUrl &&
+      entry.prRepository
     ) {
-      appendEntryToFile(this.sessionFile, {
+      appendEntryToFile(sessionFile, {
         type: 'pr-link',
         sessionId,
-        prNumber: this.currentSessionPrNumber,
-        prUrl: this.currentSessionPrUrl,
-        prRepository: this.currentSessionPrRepository,
+        prNumber: entry.prNumber,
+        prUrl: entry.prUrl,
+        prRepository: entry.prRepository,
         timestamp: new Date().toISOString(),
       })
     }
     if (
-      this.currentSessionGoal &&
-      (this.currentSessionGoal.status === 'active' ||
-        this.currentSessionGoal.status === 'paused')
+      entry?.goal &&
+      (entry.goal.status === 'active' || entry.goal.status === 'paused')
     ) {
-      appendEntryToFile(this.sessionFile, {
+      appendEntryToFile(sessionFile, {
         type: 'goal-state',
         sessionId,
-        goal: this.currentSessionGoal,
+        goal: entry.goal,
       })
     }
-    if (this.currentSessionBranch) {
-      appendEntryToFile(this.sessionFile, {
-        ...this.currentSessionBranch,
+    if (entry?.branch) {
+      appendEntryToFile(sessionFile, {
+        ...entry.branch,
         sessionId,
       })
     }
   }
 
-  async flush(): Promise<void> {
+  /**
+   * One authoritative metadata state for several cache keys naming the
+   * same transcript. Two SDK contexts with the same session id and an
+   * explicit project directory but different cwds keep separate keys
+   * (see sessionFileKeyForIdentity) — deliberately, so genuinely
+   * separate SDK destinations stay isolated — but with an explicit
+   * project directory those keys are aliases of ONE transcript, and
+   * stamping each in turn replays stale state over fresher state.
+   * The keys themselves are left alone; only the shutdown stamp is
+   * reconciled, so per-context isolation during the turns is untouched.
+   *
+   * Other fields fold defined-wins in cache order, matching the old
+   * per-key stamping where the last alias stamped won for tail-read
+   * fields. The goal and the worktree state are the exceptions: each
+   * resolves last-writer-wins by its sequence (`goalSeq`,
+   * `worktreeSeq`), and an explicit clear (goal: null) or exit
+   * (worktree: null) with the highest sequence is authoritative —
+   * reAppendSessionMetadataForKey writes nothing for a null goal, so
+   * the merged entry's null lets the clear already in the file stand
+   * as the last goal-state entry instead of resurrecting the cleared
+   * goal, and it writes null for a worktree exit so the merged entry's
+   * null lets the exit already in the file stand as the last
+   * worktree-state entry instead of resurrecting the exited worktree.
+   */
+  private reconcileAliasMetadata(keys: string[]): SessionMetadata {
+    let merged: SessionMetadata = {}
+    for (const key of keys) {
+      const entry = this.metadataEntryForKey(key)
+      if (!entry) continue
+      merged = mergeSessionMetadata(merged, entry)
+    }
+    let bestSeq = -1
+    let bestGoal: SessionMetadata['goal'] = undefined
+    let hasGoal = false
+    for (const key of keys) {
+      const entry = this.metadataEntryForKey(key)
+      if (!entry || entry.goal === undefined) continue
+      const seq = entry.goalSeq ?? 0
+      if (seq >= bestSeq) {
+        bestSeq = seq
+        bestGoal = entry.goal
+        hasGoal = true
+      }
+    }
+    if (hasGoal) {
+      merged.goal = bestGoal
+      merged.goalSeq = bestSeq
+    } else {
+      delete merged.goal
+      delete merged.goalSeq
+    }
+    let bestWorktreeSeq = -1
+    let bestWorktree: SessionMetadata['worktree'] = undefined
+    let hasWorktree = false
+    for (const key of keys) {
+      const entry = this.metadataEntryForKey(key)
+      if (!entry || entry.worktree === undefined) continue
+      const seq = entry.worktreeSeq ?? 0
+      if (seq >= bestWorktreeSeq) {
+        bestWorktreeSeq = seq
+        bestWorktree = entry.worktree
+        hasWorktree = true
+      }
+    }
+    if (hasWorktree) {
+      merged.worktree = bestWorktree
+      merged.worktreeSeq = bestWorktreeSeq
+    } else {
+      delete merged.worktree
+      delete merged.worktreeSeq
+    }
+    return merged
+  }
+
+  /**
+   * Shutdown re-append: one stamp per retained transcript, not per
+   * cache key. The shutdown cleanup runs in the host/global context,
+   * after the SDK turns it serves have left their async contexts — the
+   * ambient getters cannot reach those sessions' pointers or metadata,
+   * so without this their titles/tags fall outside the listing windows
+   * (#2489). Only sessions with a retained pointer are covered;
+   * evicted sessions stay out of scope. Called by the process-global
+   * cleanup handler, not by compaction or materialization — those serve
+   * one live session only.
+   *
+   * The ambient pointer is restored first (an evicted session
+   * re-derives it from its existing transcript, as
+   * reAppendSessionMetadata does) so it joins the grouping like any
+   * other retained pointer: a transcript the global context also names
+   * is stamped once, with the same reconciled state, instead of once
+   * per alias. Bounded by the per-context cache bound (see
+   * boundSessionCaches).
+   */
+  reAppendSessionMetadataOnShutdown(): void {
+    if (this.shouldSkipPersistence()) return
+    if (!this.sessionFile) this.restoreEvictedSessionFile()
+    const keysByPath = new Map<string, string[]>()
+    for (const [key, path] of [...this.sessionFiles]) {
+      const resolved = resolvePath(path)
+      const keys = keysByPath.get(resolved) ?? []
+      keys.push(key)
+      keysByPath.set(resolved, keys)
+    }
+    for (const [resolved, keys] of keysByPath) {
+      if (this.isDeletedSessionFile(resolved)) continue
+      // A transcript removed by another process leaves no deletion
+      // marker: isDeletedSessionFile only covers this instance's
+      // forgetDeletedSession, and readFileTailSync returns '' for a
+      // missing file — so without this check the stamp below recreates
+      // the transcript from cached metadata, and the deleted session
+      // reappears in listings (#2489). The check lives here, not in
+      // reAppendSessionMetadataForKey: materializeSessionFile re-appends
+      // before the file exists on purpose, to create it with the cached
+      // startup metadata. (A deletion racing this check is the same
+      // residual micro-race as materializeSessionFile's — see the
+      // deliberate non-fixes on #2489.)
+      if (!existsSync(resolved)) continue
+      const { sessionId } = splitSessionFileKey(keys[0])
+      if (!sessionId) continue
+      // One key: the existing per-key behavior, unchanged. Several keys
+      // for one transcript: stamp once with the reconciled state.
+      if (keys.length === 1) {
+        this.reAppendSessionMetadataForKey(
+          keys[0],
+          resolved,
+          sessionId as UUID,
+        )
+      } else {
+        this.reAppendSessionMetadataForKey(
+          keys[0],
+          resolved,
+          sessionId as UUID,
+          false,
+          this.reconcileAliasMetadata(keys),
+        )
+      }
+    }
+  }
+
+  /**
+   * Drain the queued-write loop (and clear a pending drain timer)
+   * without waiting for tracked writes to finish.
+   *
+   * forgetDeletedSession uses this instead of flush(): a turn parked in
+   * waitForDeletionToSettle holds its tracked-write count while it waits
+   * for the deletion to settle, so flush()'s count wait would deadlock —
+   * the deletion waits for the turn, the turn waits for the deletion,
+   * and nothing bounds the wait. The count wait is not needed here:
+   * queued appends are drained (and dropped for the marked path at write
+   * time, see appendDirectlyToFile), direct appends that already passed
+   * the mark check are awaited separately below via
+   * pendingDirectAppends, and every other write path checks the mark
+   * when it actually writes.
+   */
+  private async drainWriteQueues(): Promise<void> {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
@@ -1414,6 +2444,10 @@ class Project {
       }
       await this.startDrain()
     }
+  }
+
+  async flush(): Promise<void> {
+    await this.drainWriteQueues()
 
     // Wait for non-queue tracked operations (e.g. removeMessageByUuid)
     if (this.pendingWriteCount === 0) {
@@ -1543,7 +2577,7 @@ class Project {
 
   /**
    * True when test env / cleanupPeriodDays=0 / --no-session-persistence /
-   * CLAUDE_CODE_SKIP_PROMPT_HISTORY should suppress all transcript writes.
+   * OPENCLAUDE_SKIP_PROMPT_HISTORY should suppress all transcript writes.
    * Shared guard for appendEntry and materializeSessionFile so both skip
    * consistently. The env var is set by tmuxSocket.ts so Tungsten-spawned
    * test sessions don't pollute the user's --resume list.
@@ -1557,20 +2591,105 @@ class Project {
    * buffered entries. Called on the first user/assistant message.
    */
   private async materializeSessionFile(): Promise<void> {
+    // Runtime metadata must not become startup selections just because this
+    // conversation opted out of writing its transcript.
+    this.markSessionStarted(this.sessionFileKey())
     // Guard here too — reAppendSessionMetadata writes via appendEntryToFile
     // (not appendEntry) so it would bypass the per-entry persistence check
     // and create a metadata-only file despite --no-session-persistence.
     if (this.shouldSkipPersistence()) return
-    this.ensureCurrentSessionFile()
+    // Derive the path without publishing the pointer yet: a deletion
+    // settling during the wait below drops a pointer published here
+    // (forgetSessionCaches), and materialization would not restore it —
+    // the transcript is gone, so nothing can re-derive it, and the first
+    // message would stay buffered and unwritten.
+    const pendingPath = resolvePath(getTranscriptPath())
+    // A deletion of this transcript may be in flight: forgetDeletedSession
+    // marked the path, but the caller has not removed the file yet. The
+    // restore below only fires once the file is gone, so without this
+    // wait a turn starting in that window would keep the mark, have its
+    // writes dropped, and lose its first message to the removal. Wait
+    // for the deletion to settle first — then the file is either gone
+    // (the restore un-marks and the turn starts clean) or it survived
+    // and the failure path already restored writes.
+    if (this.isDeletedSessionFile(pendingPath)) {
+      await this.waitForDeletionToSettle(pendingPath)
+    }
+    // Publish the pointer only now that the deletion has settled: any
+    // pointer published before the wait may have been dropped by the
+    // deletion's cache cleanup while this turn was parked on it.
+    const sessionFile = resolvePath(this.ensureCurrentSessionFile())
+    // A deleted session's id may be reused by a fresh session at the same
+    // path: the transcript is gone, so the deleted mark no longer protects
+    // anything — it would only drop the new session's writes (the write
+    // layer drops every append to a marked path, and the buffer path never
+    // flushes). A returning session's file exists, so this only fires for a
+    // fresh session at a recycled path. forgetDeletedSession already awaited
+    // every pre-delete write, and materialize only runs for a live session's
+    // first conversation message — late title/summary/metadata writes from
+    // the deleted session go through appendEntry/appendEntryToFile directly
+    // and never reach it.
+    if (
+      this.isDeletedSessionFile(sessionFile) &&
+      !(await this.transcriptExists(sessionFile))
+    ) {
+      this.restoreSessionWrites(sessionFile)
+    }
     // mode/agentSetting are cache-only pre-materialization; write them now.
     this.reAppendSessionMetadata()
-    if (this.pendingEntries.length > 0) {
-      const buffered = this.pendingEntries
-      this.pendingEntries = []
+    const buffered = this.pendingEntries.get(sessionFile)
+    if (buffered && buffered.length > 0) {
+      this.pendingEntries.delete(sessionFile)
       for (const entry of buffered) {
         await this.appendEntry(entry)
       }
     }
+  }
+
+  private sidechainWrites = new Map<string, Promise<void>>()
+  // Producer destinations outlive /clear and project/subdirectory overrides.
+  readonly sidechainProducerPaths = new Map<string, Set<string>>()
+
+  private async appendSidechainEntry(agentId: string, path: string, data: string): Promise<void> {
+    await this.appendToFile(path, data)
+    let paths = this.sidechainProducerPaths.get(agentId)
+    if (!paths) {
+      paths = new Set()
+      this.sidechainProducerPaths.set(agentId, paths)
+    }
+    paths.add(resolvePath(path))
+  }
+
+  insertSidechainTranscript(
+    messages: Transcript,
+    agentId?: string,
+    startingParentUuid?: UUID | null,
+    captureDestination = true,
+  ): Promise<void> {
+    // Track the predecessor wait too: shutdown flushes must see queued chains.
+    return this.trackWrite(async () => {
+      if (!agentId) {
+        return this.insertMessageChain(messages, true, agentId, startingParentUuid)
+      }
+      // Handoff can restart the same agent before its old iterator has closed.
+      // Join whole chains; the file lock alone only serializes single appends.
+      const destination: SidechainDestination | undefined = captureDestination ? {
+        path: getAgentTranscriptPath(asAgentId(agentId)),
+        sessionId: getSessionId() as UUID,
+      } : undefined
+      // Live-path producers still serialize chains, without freezing a session.
+      const path = destination?.path ?? `live:${agentId}`
+      const previous = this.sidechainWrites.get(path)
+      const write = (previous?.catch(() => {}) ?? Promise.resolve()).then(() =>
+        this.insertMessageChain(messages, true, agentId, startingParentUuid, undefined, destination),
+      )
+      this.sidechainWrites.set(path, write)
+      try {
+        await write
+      } finally {
+        if (this.sidechainWrites.get(path) === write) this.sidechainWrites.delete(path)
+      }
+    })
   }
 
   async insertMessageChain(
@@ -1579,15 +2698,44 @@ class Project {
     agentId?: string,
     startingParentUuid?: UUID | null,
     teamInfo?: { teamName?: string; agentName?: string },
+    sidechainDestination?: SidechainDestination,
   ) {
     return this.trackWrite(async () => {
       let parentUuid: UUID | null = startingParentUuid ?? null
 
-      // First user/assistant message materializes the session file.
-      // Hook progress/attachment messages alone stay buffered.
+      // A deletion of this session's transcript may be in flight while
+      // its pointer is already cached: the gate below only materializes —
+      // and waits for the deletion to settle — when the pointer is null,
+      // so a turn starting in that window would append into the marked
+      // path and have its message discarded by the write layer. If the
+      // removal then fails, the surviving transcript is missing the
+      // turn's first message (#2489). Wait for the deletion to settle
+      // first; the gate below then re-reads the pointer — dropped by the
+      // deletion's cache cleanup — and materializes it afresh, from the
+      // surviving transcript when the removal failed or clean at the
+      // recycled path when it succeeded. Scoped to this
+      // session's own transcript: a sidechain insert for another session
+      // writes to its own file, not this pointer. The wait cannot
+      // deadlock the deletion: forgetDeletedSession only drains the
+      // write queues, it never waits for a parked turn's write count.
+      const insertsIntoCurrentSession =
+        !sidechainDestination ||
+        sidechainDestination.sessionId === getSessionId()
+      const cachedSessionFile = this.sessionFile
       if (
-        this.sessionFile === null &&
-        messages.some(m => m.type === 'user' || m.type === 'assistant')
+        insertsIntoCurrentSession &&
+        cachedSessionFile !== null &&
+        this.isDeletedSessionFile(cachedSessionFile)
+      ) {
+        await this.waitForDeletionToSettle(cachedSessionFile)
+      }
+
+      // First conversation message materializes the session file.
+      // Hook progress/attachment messages and local-command bookkeeping
+      // alone stay buffered.
+      if (
+        this.sessionFile === null && messages.some(startsConversation) &&
+        (!sidechainDestination || sidechainDestination.sessionId === getSessionId())
       ) {
         await this.materializeSessionFile()
       }
@@ -1602,8 +2750,17 @@ class Project {
       }
 
       // Get slug if one exists for this session (used for plan files, etc.)
-      const sessionId = getSessionId()
+      const sessionId = sidechainDestination?.sessionId ?? getSessionId()
       const slug = getPlanSlugCache().get(sessionId)
+
+      // Resolved parentUuid of each chain participant written in this batch,
+      // keyed by message uuid. Used to detect when the sourceToolAssistantUUID
+      // override would fork a sibling branch off a chain this batch already
+      // extended past the assistant (REPL virtual inner provenance).
+      const resolvedParentByUuid = new Map<UUID, UUID | null>()
+      const persistedParentByUuid = isSidechain
+        ? undefined
+        : (await getSessionMessageIndex(sessionId as UUID)).parents
 
       for (const message of messages) {
         const isCompactBoundary = isCompactBoundaryMessage(message)
@@ -1616,7 +2773,34 @@ class Project {
           'sourceToolAssistantUUID' in message &&
           message.sourceToolAssistantUUID
         ) {
-          effectiveParentUuid = message.sourceToolAssistantUUID
+          const sourceUuid = message.sourceToolAssistantUUID
+          effectiveParentUuid = sourceUuid
+          // The override exists for late-arriving parallel tool results that
+          // must attach back to their own assistant across separate inserts.
+          // Across one batch or earlier persisted writes it can instead fork
+          // a sibling branch: a Code Mode REPL turn writes the virtual inner
+          // provenance chain off the outer assistant first, then the outer
+          // tool_result last. Pointing the outer result back at the outer
+          // assistant makes it a sibling of the virtual chain root, and
+          // buildConversationChain's single parent walk drops the entire
+          // virtual branch on resume. When the sequential parent already
+          // descends from the source assistant, the linear write-order parent
+          // preserves both the pairing (carried by tool_use_id) and every
+          // intermediate message, so keep it.
+          let cursor: UUID | null = parentUuid
+          const ancestrySeen = new Set<UUID>()
+          while (cursor !== null && !ancestrySeen.has(cursor)) {
+            if (cursor === sourceUuid) {
+              effectiveParentUuid = parentUuid
+              break
+            }
+            ancestrySeen.add(cursor)
+            const next = resolvedParentByUuid.has(cursor)
+              ? resolvedParentByUuid.get(cursor)
+              : persistedParentByUuid?.get(cursor)
+            if (next === undefined) break
+            cursor = next
+          }
         }
 
         const transcriptMessage: TranscriptMessage = {
@@ -1645,7 +2829,7 @@ class Project {
           gitBranch,
           slug,
         }
-        await this.appendEntry(transcriptMessage)
+        await this.appendEntry(transcriptMessage, sidechainDestination?.sessionId, sidechainDestination)
         const shouldTrackReplay = !this.shouldSkipPersistence()
         if (shouldTrackReplay && !isSidechain && message.type === 'user') {
           const content = getFirstMeaningfulUserMessageTextContent([message])
@@ -1688,6 +2872,10 @@ class Project {
           }
         }
         if (isChainParticipant(message)) {
+          resolvedParentByUuid.set(
+            message.uuid as UUID,
+            transcriptMessage.parentUuid ?? null,
+          )
           parentUuid = message.uuid
         }
       }
@@ -1757,14 +2945,30 @@ class Project {
         goal,
       }
       if (sessionId === getSessionId()) {
-        this.currentSessionGoal = goal ?? undefined
+        // Keep an explicit clear as null, not undefined: undefined deletes
+        // the field from the cache, erasing the evidence that the goal was
+        // cleared — and a failed-deletion merge would then restore the saved
+        // active goal over it. Null is a real value (see
+        // mergeSessionMetadata) and wins like any other defined field.
+        this.currentSessionGoal = goal
       }
       await this.appendEntry(entry, sessionId)
     })
   }
 
-  async appendEntry(entry: Entry, sessionId: UUID = getSessionId() as UUID) {
+  async appendEntry(
+    entry: Entry,
+    sessionId: UUID = getSessionId() as UUID,
+    sidechainDestination?: SidechainDestination,
+  ) {
     if (this.shouldSkipPersistence()) {
+      return
+    }
+
+    if (sidechainDestination && isTranscriptMessage(entry) && entry.isSidechain && entry.agentId !== undefined) {
+      // The queue key, session stamp and every append belong to the submission,
+      // even if /clear changes the active session while this chain is waiting.
+      await this.appendSidechainEntry(entry.agentId, sidechainDestination.path, jsonStringify(entry) + '\n')
       return
     }
 
@@ -1775,10 +2979,53 @@ class Project {
     if (isCurrentSession) {
       // Buffer until materializeSessionFile runs (first user/assistant message).
       if (this.sessionFile === null) {
-        this.pendingEntries.push(entry)
-        return
+        const pendingPath = resolvePath(getTranscriptPath())
+        // Capture the originating identity before the existence check
+        // below: a switch while it is in flight changes the ambient
+        // identity, and publishing through the ambient setter would
+        // install this path under the new session's key (#2489).
+        const originKey = this.sessionFileKey()
+        // The cached pointer can be dropped while the transcript already
+        // exists on disk — LRU eviction (boundSessionCaches) drops
+        // long-idle contexts, and a switch drops it too. Buffering here
+        // would strand the entry: only materializeSessionFile flushes the
+        // buffer, on the first user/assistant message, and a turn that ends
+        // after a non-conversation record (e.g. goal-state) never reaches
+        // it. The file already exists, so restoring the pointer cannot
+        // create a metadata-only file; write through instead. Deleted
+        // transcripts are never buffered: the write layer drops them
+        // either way, and the pointer must not be resurrected for one.
+        if (
+          !this.isDeletedSessionFile(pendingPath) &&
+          (await this.transcriptExists(pendingPath)) &&
+          !this.isDeletedSessionFile(pendingPath)
+        ) {
+          // Publish under the identity that initiated the lookup, and
+          // write to the captured destination — not to whatever the
+          // ambient key resolves to now.
+          this.setSessionFileForKey(originKey, pendingPath)
+          sessionFile = pendingPath
+        } else {
+          // Re-check after the await above: a deletion may have marked
+          // the path while the existence check was in flight. Deferred
+          // writes for a deleted transcript are dropped, not buffered —
+          // a late write from the deleted session (an attribution
+          // snapshot, a goal update) would otherwise sit in the buffer
+          // until a fresh session reusing the id materializes, and flush
+          // into its transcript. A live session's own writes reach the
+          // file through the write layer, which drops marked paths.
+          if (this.isDeletedSessionFile(pendingPath)) return
+          let buffered = this.pendingEntries.get(pendingPath)
+          if (!buffered) {
+            buffered = []
+            this.pendingEntries.set(pendingPath, buffered)
+          }
+          buffered.push(entry)
+          return
+        }
+      } else {
+        sessionFile = this.sessionFile
       }
-      sessionFile = this.sessionFile
     } else {
       const existing = await this.getExistingSessionFile(sessionId)
       if (!existing) {
@@ -1833,6 +3080,9 @@ class Project {
     } else if (entry.type === 'mode') {
       // Mode entries can always be appended
       void this.enqueueWrite(sessionFile, entry)
+    } else if (entry.type === 'code-mode') {
+      // Code Mode entries can always be appended
+      void this.enqueueWrite(sessionFile, entry)
     } else if (entry.type === 'worktree-state') {
       void this.enqueueWrite(sessionFile, entry)
     } else if (entry.type === 'content-replacement') {
@@ -1856,7 +3106,8 @@ class Project {
       // Always append. Last-wins on restore — later entries supersede.
       void this.enqueueWrite(sessionFile, entry)
     } else {
-      const messageSet = await getSessionMessages(sessionId)
+      const messageIndex = await getSessionMessageIndex(sessionId)
+      const messageSet = messageIndex.uuids
       if (entry.type === 'queue-operation') {
         // Queue operations are always appended to the session file
         void this.enqueueWrite(sessionFile, entry)
@@ -1883,8 +3134,13 @@ class Project {
         // exhausts retries → gracefulShutdownSync(1). See inc-4718.
         const isNewUuid = !messageSet.has(entry.uuid)
         if (isAgentSidechain || isNewUuid) {
-          // Enqueue write — appendToFile handles ENOENT by creating directories
-          void this.enqueueWrite(targetFile, entry)
+          if (isAgentSidechain) {
+            // Agent completion awaits this producer. Use the existing per-file
+            // append/lock path so unrelated session queues cannot gate output.
+            await this.appendSidechainEntry(entry.agentId!, targetFile, jsonStringify(entry) + '\n')
+          } else {
+            void this.enqueueWrite(targetFile, entry)
+          }
 
           if (!isAgentSidechain) {
             // messageSet is main-file-authoritative. Sidechain entries go to a
@@ -1893,13 +3149,9 @@ class Project {
             // written to the main session file. The next main-thread message then
             // chains its parentUuid to a UUID that only exists in the agent file,
             // and --resume's buildConversationChain terminates at the dangling ref.
-            // Same constraint for remote (inc-4718 above): sidechain persisting a
-            // UUID the main thread hasn't written yet → 409 when main writes it.
             messageSet.add(entry.uuid)
+            messageIndex.parents.set(entry.uuid, entry.parentUuid ?? null)
 
-            if (isTranscriptMessage(entry)) {
-              await this.persistToRemote(sessionId, entry)
-            }
           }
         }
       } else {
@@ -1931,6 +3183,337 @@ class Project {
    * Caches positive results so we only stat once per session.
    */
   private existingSessionFiles = new Map<string, string>()
+
+  /**
+   * Transcripts deleted (e.g. from /sessions) during this process. Writers
+   * that finish later — async AI title, task summary, queued appends, the
+   * exit-time metadata re-append — would otherwise recreate the file with
+   * metadata only, and the session would reappear in /sessions and /resume.
+   */
+  private deletedSessionFiles = new Set<string>()
+
+  /**
+   * Metadata cache entries and started identities dropped by
+   * forgetDeletedSession, keyed by the deleted transcript's resolved
+   * path. Restored by restoreSessionWrites when the transcript survives
+   * its removal; a fresh session at a recycled path consumes (discards)
+   * the snapshot instead, so the new transcript never inherits the
+   * deleted session's title/tag. Overlapping deletions of the same
+   * transcript merge into one snapshot — a later attempt must not
+   * overwrite the original with the (possibly empty) set it dropped —
+   * and the snapshot is discarded by finishDeletedSession once the last
+   * overlapping attempt finishes, so a successful removal leaves
+   * nothing behind. Like deletedSessionFiles, an entry lingers only
+   * while its deletion attempts are still running.
+   *
+   * The started identities ride in the same snapshot as the metadata
+   * they guard: a failed removal restores both together, so the
+   * surviving session keeps its established status and a later switch
+   * cannot migrate its title into another session.
+   */
+  private droppedSessionMetadata = new Map<
+    string,
+    {
+      metadata: Array<[string, SessionMetadata]>
+      startedKeys: Set<string>
+    }
+  >()
+
+  /**
+   * Deletion attempts still running per resolved transcript path (see
+   * forgetDeletedSession / finishDeletedSession). The snapshot above
+   * survives until this count reaches zero, so an overlapping deletion
+   * whose removal fails can still restore from it. The count is also
+   * the "a deletion is in flight" signal a new turn reusing the id
+   * waits on (see waitForDeletionToSettle): it is raised when
+   * forgetDeletedSession marks the path, so it covers the whole
+   * mark-before-unlink window, not just the removal itself.
+   */
+  private pendingDeletionAttempts = new Map<string, number>()
+
+  // Turns parked while a deletion of one transcript finishes, keyed by
+  // the same resolved path as pendingDeletionAttempts. Resolved by
+  // finishDeletedSession when the last attempt for the path settles.
+  private deletionSettledWaiters = new Map<string, Array<() => void>>()
+
+  /**
+   * Wait until no deletion attempt is in flight for this transcript.
+   * A new turn reusing a deleted id calls this from
+   * materializeSessionFile before deciding whether the deleted mark
+   * still protects anything: without the wait it would see the mark
+   * with the file still present, skip the restore, and have its writes
+   * dropped — then lose its first message to the removal. Returns at
+   * once when no deletion is in flight. Both deletion callers pair
+   * every forgetDeletedSession with finishDeletedSession on all paths,
+   * so the wait always resolves.
+   */
+  private waitForDeletionToSettle(filePath: string): Promise<void> {
+    const resolved = resolvePath(filePath)
+    if (!this.pendingDeletionAttempts.has(resolved)) {
+      return Promise.resolve()
+    }
+    return new Promise<void>(resolve => {
+      const waiters = this.deletionSettledWaiters.get(resolved)
+      if (waiters) {
+        waiters.push(resolve)
+      } else {
+        this.deletionSettledWaiters.set(resolved, [resolve])
+      }
+    })
+  }
+
+  /** Release the turns waitForDeletionToSettle parked for this transcript. */
+  private notifyDeletionSettled(filePath: string): void {
+    const resolved = resolvePath(filePath)
+    const waiters = this.deletionSettledWaiters.get(resolved)
+    if (!waiters) return
+    this.deletionSettledWaiters.delete(resolved)
+    for (const resolve of waiters) resolve()
+  }
+
+  /** True when `filePath` is a transcript deleted earlier in this process. */
+  isDeletedSessionFile(filePath: string): boolean {
+    return (
+      this.deletedSessionFiles.size > 0 &&
+      this.deletedSessionFiles.has(resolvePath(filePath))
+    )
+  }
+
+  /**
+   * Drop the per-context transcript caches belonging to the deleted
+   * transcript — the cached file pointer and the cached metadata (title,
+   * tag, ...). A cache key names its transcript: session id + project
+   * directory. The same id in another project directory keeps its cached
+   * pointer and metadata: if its title has fallen outside both 64KB
+   * windows, a later re-append could not restore it from the tail.
+   *
+   * Returns the metadata entries and started identities dropped, so
+   * restoreSessionWrites can put them back when the transcript survives
+   * its removal.
+   */
+  private forgetSessionCaches(
+    sessionId: UUID,
+    transcriptPath: string,
+  ): {
+    metadata: Array<[string, SessionMetadata]>
+    startedKeys: string[]
+  } {
+    const deleted = resolvePath(transcriptPath)
+    const namesDeletedTranscript = (key: string): boolean => {
+      if (!key.startsWith(`${sessionId}\0`)) return false
+      const parts = key.split('\0')
+      const projectDir = parts[1] ?? ''
+      if (projectDir) {
+        return (
+          resolvePath(join(projectDir, `${sessionId}.jsonl`)) === deleted
+        )
+      }
+      // No explicit project directory: the key's transcript is the one
+      // its cached pointer already resolves to. A pointerless SDK entry
+      // still names its destination cwd in the key's third component —
+      // compare the transcript that key derives, so a same-id session in
+      // another cwd keeps its cached metadata. A pointerless global entry
+      // names no destination of its own, and the id alone names the
+      // deletion's transcript.
+      const pointer = this.sessionFiles.get(key)
+      if (pointer) return resolvePath(pointer) === deleted
+      if (splitSessionFileKey(key).cwd !== null) {
+        return resolvePath(this.transcriptPathForKey(key)) === deleted
+      }
+      return true
+    }
+    // Read the sibling pointers before dropping them below: a metadata
+    // entry's transcript is the one its own cached pointer resolves to.
+    const droppedMetadata: Array<[string, SessionMetadata]> = []
+    for (const key of [...this.sessionMetadata.keys()]) {
+      if (namesDeletedTranscript(key)) {
+        const entry = this.sessionMetadata.get(key)
+        if (entry) droppedMetadata.push([key, entry])
+        this.sessionMetadata.delete(key)
+      }
+    }
+    // The started identities for the deleted transcript are released
+    // with its caches: a deleted session must not keep retaining its
+    // identity in a long-running host (#2489). They ride in the snapshot
+    // with the metadata, so a failed removal restores them together.
+    const droppedStartedKeys: string[] = []
+    for (const key of [...this.startedSessionKeys.keys()]) {
+      if (namesDeletedTranscript(key)) {
+        droppedStartedKeys.push(key)
+        this.startedSessionKeys.delete(key)
+      }
+    }
+    for (const key of [...this.sessionFiles.keys()]) {
+      if (namesDeletedTranscript(key)) this.sessionFiles.delete(key)
+    }
+    return { metadata: droppedMetadata, startedKeys: droppedStartedKeys }
+  }
+
+  async forgetDeletedSession(
+    sessionId: UUID,
+    transcriptPath: string,
+  ): Promise<void> {
+    const resolved = resolvePath(transcriptPath)
+    this.deletedSessionFiles.add(resolved)
+    // Count the attempt from the mark, not from the settle below: the
+    // count is also the "a deletion is in flight" signal a new turn
+    // reusing this id waits on (see waitForDeletionToSettle), and the
+    // window it must cover starts at the mark — before flush() — not
+    // after it. Both callers pair every forget with finishDeletedSession
+    // on all paths, so the count always returns to zero.
+    this.pendingDeletionAttempts.set(
+      resolved,
+      (this.pendingDeletionAttempts.get(resolved) ?? 0) + 1,
+    )
+    this.existingSessionFiles.delete(sessionId)
+    // The session is gone; its buffered entries have nowhere to go.
+    this.pendingEntries.delete(resolved)
+    if (this.sessionFile && this.isDeletedSessionFile(this.sessionFile)) {
+      this.resetSessionFile()
+    }
+    // Let an in-flight drain finish so no write lands after the caller
+    // removes the file; queued appends for it are now skipped. Drain only
+    // — flush() would also wait for tracked writes to finish, and a turn
+    // parked on this deletion (see waitForDeletionToSettle) holds its
+    // count until it settles, which is this call: that wait never ends.
+    await this.drainWriteQueues()
+    // flush() does not wait for direct appends. One that passed the deleted
+    // check before the path was marked can still be waiting on mkdir or the
+    // file lock, and would recreate the file after the caller removes it.
+    const inFlight = [...this.pendingDirectAppends]
+      .filter(([path]) => this.isDeletedSessionFile(path))
+      .flatMap(([, appends]) => [...appends])
+    await Promise.allSettled(inFlight)
+    // The session is gone for good: drop its per-context caches too, or a
+    // later query reusing its id and cwd hits the same sessionFileKey and
+    // the fresh transcript inherits the deleted session's cached title/tag
+    // (the fresh file's tail holds neither, so the stale cache stands on
+    // re-append). Only the caches naming the deleted transcript are
+    // dropped: the same id in another project directory keeps its own.
+    // The deleter runs in another context, so a current-context-only clear
+    // cannot reach these entries. Only after the settle above: a flush
+    // failure leaves the transcript on disk, and its caches must survive
+    // with it. The dropped metadata is kept for restoreSessionWrites, in
+    // case the removal itself fails and the transcript survives. A later
+    // overlapping deletion of the same transcript merges into the snapshot
+    // instead of replacing it: the first attempt may have dropped the only
+    // entry holding the title, and the second would otherwise overwrite it
+    // with an empty set. The snapshot stays until finishDeletedSession runs
+    // for the last overlapping attempt.
+    const dropped = this.forgetSessionCaches(sessionId, transcriptPath)
+    const existing = this.droppedSessionMetadata.get(resolved)
+    if (existing) {
+      for (const [key, entry] of dropped.metadata) {
+        const prior = existing.metadata.find(([priorKey]) => priorKey === key)
+        if (prior) {
+          // A concurrent update recreated this entry after the first deletion
+          // dropped it: keep both sides' fields, the newer entry winning on
+          // the fields it defines.
+          prior[1] = mergeSessionMetadata(prior[1], entry)
+        } else {
+          existing.metadata.push([key, entry])
+        }
+      }
+      for (const key of dropped.startedKeys) existing.startedKeys.add(key)
+    } else {
+      this.droppedSessionMetadata.set(resolved, {
+        metadata: dropped.metadata,
+        startedKeys: new Set(dropped.startedKeys),
+      })
+    }
+  }
+
+  /**
+   * Undo forgetDeletedSession for a transcript that could not be removed.
+   * The metadata cache entries and started identities dropped for it are
+   * restored — but only when the transcript is still on disk. A fresh
+   * session at a recycled path also calls this (via materializeSessionFile)
+   * to un-mark the path, and restoring the deleted session's title/tag
+   * there would hand them to the new transcript: when the file is gone the
+   * snapshot is consumed (discarded) instead. When the file survives, a
+   * live update may have recreated an entry under the same key while
+   * deletion was pending, so the saved fields are merged with the live
+   * entry instead of skipping the key (which lost the title/tag) or
+   * overwriting it (which lost the concurrent update). The restored entries
+   * count against the cache bound, like any other write. The snapshot
+   * itself stays until finishDeletedSession runs for the last overlapping
+   * deletion attempt, so a still-running attempt can restore from it too.
+   * The file pointer needs no snapshot: it re-derives from the context
+   * identity, and the eviction fix restores it when the transcript exists.
+   */
+  restoreSessionWrites(transcriptPath: string): void {
+    const resolved = resolvePath(transcriptPath)
+    // Another deletion attempt for this transcript is still in flight:
+    // its unlink may yet remove the file, so the write block must stay
+    // until the last attempt settles. Un-marking here would let a
+    // replacement turn write to the surviving file, only for the other
+    // attempt's unlink to remove its data — and leave the path unmarked,
+    // so later metadata appends could recreate the deleted transcript.
+    // The snapshot stays too: the remaining attempt restores from it if
+    // its own removal fails, or discards it via finishDeletedSession if
+    // it succeeds. The caller's own attempt is counted, so "another" is
+    // a count above one; a fresh session at a recycled path restores with
+    // no attempt in flight and is unaffected.
+    if ((this.pendingDeletionAttempts.get(resolved) ?? 0) > 1) return
+    this.deletedSessionFiles.delete(resolved)
+    const dropped = this.droppedSessionMetadata.get(resolved)
+    if (!dropped || !existsSync(resolved)) {
+      // No transcript to restore into (recycled path): consume the snapshot
+      // so the new transcript never inherits the deleted session's title/tag.
+      this.droppedSessionMetadata.delete(resolved)
+      return
+    }
+    for (const [key, entry] of dropped.metadata) {
+      const current = this.sessionMetadata.get(key)
+      if (!current) {
+        // Copy: the snapshot stays until the deletion attempts finish, so
+        // the live cache must not alias its entries.
+        this.sessionMetadata.set(key, { ...entry })
+      } else {
+        // A live update recreated this entry while deletion was pending:
+        // keep its fields and fill the saved ones (title, tag) back in
+        // around it.
+        this.sessionMetadata.set(key, mergeSessionMetadata(entry, current))
+      }
+    }
+    // The surviving session is established again: its started identities
+    // were dropped with its caches above, so restore them with the
+    // metadata — otherwise a later switch would treat it as provisional
+    // and migrate its title into the next session.
+    for (const key of dropped.startedKeys) {
+      this.startedSessionKeys.set(key, true)
+    }
+    this.boundSessionCaches()
+  }
+
+  /**
+   * Mark one deletion attempt finished for a transcript forgetDeletedSession
+   * dropped the caches for. The snapshot survives while other attempts for
+   * the same transcript are still running, so an overlapping deletion whose
+   * removal fails can still restore from it. Once the last attempt finishes
+   * the snapshot is discarded: the transcript is either gone (nothing can
+   * restore it any more) or it survived and the failure path already
+   * restored the entries — either way keeping it would leak one snapshot
+   * per deletion. Callers must restore on the failure path before this,
+   * as deleteSession and deleteSessionFiles do. The deleted-file marker is
+   * untouched: only restoreSessionWrites (or a fresh session at a recycled
+   * path) clears it.
+   */
+  finishDeletedSession(transcriptPath: string): void {
+    const resolved = resolvePath(transcriptPath)
+    const inFlight = this.pendingDeletionAttempts.get(resolved)
+    if (inFlight === undefined) return
+    if (inFlight > 1) {
+      this.pendingDeletionAttempts.set(resolved, inFlight - 1)
+      return
+    }
+    this.pendingDeletionAttempts.delete(resolved)
+    this.droppedSessionMetadata.delete(resolved)
+    // The last attempt settled: a new turn parked on this transcript
+    // (see materializeSessionFile) may proceed now.
+    this.notifyDeletionSettled(resolved)
+  }
+
   private async getExistingSessionFile(
     sessionId: UUID,
   ): Promise<string | null> {
@@ -1948,88 +3531,22 @@ class Project {
     }
   }
 
-  private async persistToRemote(sessionId: UUID, entry: TranscriptMessage) {
-    if (isShuttingDown()) {
-      return
-    }
-
-    // CCR v2 path: write as internal worker event
-    if (this.internalEventWriter) {
-      try {
-        await this.internalEventWriter(
-          'transcript',
-          entry as unknown as Record<string, unknown>,
-          {
-            ...(isCompactBoundaryMessage(entry) && { isCompaction: true }),
-            ...(entry.agentId && { agentId: entry.agentId }),
-          },
-        )
-      } catch {
-        logEvent('tengu_session_persistence_failed', {})
-        logForDebugging('Failed to write transcript as internal event')
-      }
-      return
-    }
-
-    // v1 Session Ingress path
-    if (
-      !isEnvTruthy(process.env.ENABLE_SESSION_PERSISTENCE) ||
-      !this.remoteIngressUrl
-    ) {
-      return
-    }
-
-    const success = await sessionIngress.appendSessionLog(
-      sessionId,
-      entry,
-      this.remoteIngressUrl,
-    )
-
-    if (!success) {
-      logEvent('tengu_session_persistence_failed', {})
-      gracefulShutdownSync(1, 'other')
+  /**
+   * True when a transcript already exists at exactly this path. Unlike
+   * getExistingSessionFile, this stats the caller's path directly instead of
+   * the sessionId-keyed cache, so a session that moved project directories
+   * cannot mistake another directory's file for this one.
+   */
+  private async transcriptExists(filePath: string): Promise<boolean> {
+    try {
+      await stat(filePath)
+      return true
+    } catch (e) {
+      if (isFsInaccessible(e)) return false
+      throw e
     }
   }
 
-  setRemoteIngressUrl(url: string): void {
-    this.remoteIngressUrl = url
-    logForDebugging(`Remote persistence enabled with URL: ${url}`)
-    if (url) {
-      // If using CCR, don't delay messages by any more than 10ms.
-      this.FLUSH_INTERVAL_MS = REMOTE_FLUSH_INTERVAL_MS
-    }
-  }
-
-  setInternalEventWriter(writer: InternalEventWriter): void {
-    this.internalEventWriter = writer
-    logForDebugging(
-      'CCR v2 internal event writer registered for transcript persistence',
-    )
-    // Use fast flush interval for CCR v2
-    this.FLUSH_INTERVAL_MS = REMOTE_FLUSH_INTERVAL_MS
-  }
-
-  setInternalEventReader(reader: InternalEventReader): void {
-    this.internalEventReader = reader
-    logForDebugging(
-      'CCR v2 internal event reader registered for session resume',
-    )
-  }
-
-  setInternalSubagentEventReader(reader: InternalEventReader): void {
-    this.internalSubagentEventReader = reader
-    logForDebugging(
-      'CCR v2 subagent event reader registered for session resume',
-    )
-  }
-
-  getInternalEventReader(): InternalEventReader | null {
-    return this.internalEventReader
-  }
-
-  getInternalSubagentEventReader(): InternalEventReader | null {
-    return this.internalSubagentEventReader
-  }
 }
 
 export type TeamInfo = {
@@ -2101,12 +3618,10 @@ export async function recordSidechainTranscript(
   messages: Message[],
   agentId?: string,
   startingParentUuid?: UUID | null,
+  { captureDestination = true }: { captureDestination?: boolean } = {},
 ) {
-  await getProject().insertMessageChain(
-    cleanMessagesForLogging(messages),
-    true,
-    agentId,
-    startingParentUuid,
+  await getProject().insertSidechainTranscript(
+    cleanMessagesForLogging(messages), agentId, startingParentUuid, captureDestination,
   )
 }
 
@@ -2161,6 +3676,36 @@ export async function recordGoalState(
 }
 
 /**
+ * Call before deleting a saved session's transcript: blocks every later
+ * write to it in this process and waits for pending writes to settle.
+ */
+export async function forgetDeletedSession(
+  sessionId: UUID,
+  transcriptPath: string,
+): Promise<void> {
+  await getProject().forgetDeletedSession(sessionId, transcriptPath)
+}
+
+/**
+ * Undo forgetDeletedSession when the transcript is still on disk (its removal
+ * failed), so this process keeps writing to it instead of dropping writes.
+ */
+export function restoreSessionWrites(transcriptPath: string): void {
+  getProject().restoreSessionWrites(transcriptPath)
+}
+
+/**
+ * Mark one deletion attempt finished for a transcript forgetDeletedSession
+ * dropped the caches for; discards its metadata snapshot once the last
+ * overlapping attempt finishes. Call after the removal (or after restoring
+ * on the failure path) in every delete path that called
+ * forgetDeletedSession.
+ */
+export function finishDeletedSession(transcriptPath: string): void {
+  getProject().finishDeletedSession(transcriptPath)
+}
+
+/**
  * Reset the session file pointer after switchSession/regenerateSessionId.
  * The new file is created lazily on the first user/assistant message.
  */
@@ -2192,6 +3737,9 @@ export async function resetSessionFilePointer() {
 export function adoptResumedSessionFile(): void {
   const project = getProject()
   project.sessionFile = getTranscriptPath()
+  // The resumed session is established, not provisional: mark it started
+  // so a later switch does not migrate its title/agent/worktree away.
+  project.markCurrentSessionStarted()
   project.reAppendSessionMetadata(true)
 }
 
@@ -2247,175 +3795,6 @@ export async function flushSessionStorage(): Promise<void> {
   await getProject().flush()
 }
 
-export async function hydrateRemoteSession(
-  sessionId: string,
-  ingressUrl: string,
-): Promise<boolean> {
-  switchSession(asSessionId(sessionId))
-
-  const project = getProject()
-
-  try {
-    const remoteLogs = await sessionIngress.getSessionLogs(
-      sessionId,
-      ingressUrl,
-    )
-    if (remoteLogs === null || remoteLogs.length === 0) {
-      logForDebugging('Remote session hydration returned no transcript')
-      logForDiagnosticsNoPII('error', 'hydrate_remote_session_read_fail')
-      return false
-    }
-
-    // Ensure the project directory and session file exist
-    const projectDir = getProjectDir(getOriginalCwd())
-    await mkdir(projectDir, { recursive: true, mode: 0o700 })
-
-    const sessionFile = getTranscriptPathForSession(sessionId)
-
-    await project.replaceTranscriptFile(
-      sessionFile,
-      serializeTranscriptEntries(remoteLogs),
-    )
-
-    logForDebugging(`Hydrated ${remoteLogs.length} entries from remote`)
-    return remoteLogs.length > 0
-  } catch (error) {
-    logForDebugging(`Error hydrating session from remote: ${error}`)
-    logForDiagnosticsNoPII('error', 'hydrate_remote_session_fail')
-    return false
-  } finally {
-    // Set remote ingress URL after hydrating the remote session
-    // to ensure we've always synced with the remote session
-    // prior to enabling persistence
-    project.setRemoteIngressUrl(ingressUrl)
-  }
-}
-
-/**
- * Hydrate session state from CCR v2 internal events.
- * Fetches foreground and subagent events via the registered readers,
- * extracts transcript entries from payloads, and writes them to the
- * local transcript files (main + per-agent).
- * The server handles compaction filtering — it returns events starting
- * from the latest compaction boundary.
- */
-export async function hydrateFromCCRv2InternalEvents(
-  sessionId: string,
-): Promise<boolean> {
-  const startMs = Date.now()
-  switchSession(asSessionId(sessionId))
-
-  const project = getProject()
-  const reader = project.getInternalEventReader()
-  if (!reader) {
-    logForDebugging('No internal event reader registered for CCR v2 resume')
-    return false
-  }
-
-  try {
-    // Fetch foreground events
-    const events = await reader()
-    if (!events || events.length === 0) {
-      logForDebugging('CCR v2 hydration returned no foreground transcript')
-      logForDiagnosticsNoPII('error', 'hydrate_ccr_v2_read_fail')
-      return false
-    }
-
-    const projectDir = getProjectDir(getOriginalCwd())
-    await mkdir(projectDir, { recursive: true, mode: 0o700 })
-
-    // Commit the foreground transcript before reporting hydration success.
-    const sessionFile = getTranscriptPathForSession(sessionId)
-    await project.replaceTranscriptFile(
-      sessionFile,
-      serializeTranscriptEntries(events.map(event => event.payload)),
-    )
-
-    logForDebugging(
-      `Hydrated ${events.length} foreground entries from CCR v2 internal events`,
-    )
-
-    // Fetch and write subagent events
-    let subagentEventCount = 0
-    let subagentWriteFailures = 0
-    const subagentReader = project.getInternalSubagentEventReader()
-    if (subagentReader) {
-      const subagentEvents = await subagentReader()
-      if (subagentEvents === null) {
-        logForDebugging('Failed to read CCR v2 subagent events for resume')
-        logForDiagnosticsNoPII('error', 'hydrate_ccr_v2_subagent_read_fail')
-        return false
-      }
-      if (subagentEvents.length > 0) {
-        subagentEventCount = subagentEvents.length
-        // Group by agent_id
-        const byAgent = new Map<string, Record<string, unknown>[]>()
-        for (const e of subagentEvents) {
-          const agentId = e.agent_id || ''
-          if (!agentId) continue
-          let list = byAgent.get(agentId)
-          if (!list) {
-            list = []
-            byAgent.set(agentId, list)
-          }
-          list.push(e.payload)
-        }
-
-        // Agent files are independent commits. Queue them together so a
-        // failed transcript does not prevent or corrupt its siblings.
-        await Promise.all(
-          Array.from(byAgent, async ([agentId, entries]) => {
-            const agentFile = getAgentTranscriptPath(asAgentId(agentId))
-            try {
-              await mkdir(dirname(agentFile), { recursive: true, mode: 0o700 })
-              await project.replaceTranscriptFile(
-                agentFile,
-                serializeTranscriptEntries(entries),
-              )
-            } catch {
-              subagentWriteFailures++
-              logForDebugging(
-                'Failed to hydrate one CCR v2 subagent transcript',
-              )
-              logForDiagnosticsNoPII(
-                'error',
-                'hydrate_ccr_v2_subagent_write_fail',
-              )
-            }
-          }),
-        )
-
-        if (subagentWriteFailures === 0) {
-          logForDebugging(
-            `Hydrated ${subagentEvents.length} subagent entries ` +
-              `across ${byAgent.size} agents`,
-          )
-        }
-      }
-    }
-
-    if (subagentWriteFailures > 0) return false
-
-    logForDiagnosticsNoPII('info', 'hydrate_ccr_v2_completed', {
-      duration_ms: Date.now() - startMs,
-      event_count: events.length,
-      subagent_event_count: subagentEventCount,
-    })
-    return events.length > 0
-  } catch (error) {
-    // Re-throw epoch mismatch so the worker doesn't race against gracefulShutdown
-    if (
-      error instanceof Error &&
-      error.message === 'CCRClient: Epoch mismatch (409)'
-    ) {
-      throw error
-    }
-    logForDebugging(`Error hydrating session from CCR v2: ${error}`)
-    logForDiagnosticsNoPII('error', 'hydrate_ccr_v2_fail')
-    return false
-  }
-}
-
 function extractFirstPrompt(transcript: TranscriptMessage[]): string {
   const textContent = getFirstMeaningfulUserMessageTextContent(transcript)
   if (textContent) {
@@ -2434,8 +3813,8 @@ function extractFirstPrompt(transcript: TranscriptMessage[]): string {
 }
 
 /**
- * Gets the last user message that was processed (i.e., before any non-user message appears).
- * Used to determine if a session has valid user interaction.
+ * Returns the first meaningful user text from the transcript, scanning from the start.
+ * Skips meta/compact-summary entries and non-meaningful command or metadata content.
  */
 export function getFirstMeaningfulUserMessageTextContent<T extends Message>(
   transcript: T[],
@@ -2877,7 +4256,9 @@ export function stripPersistedToolUseResultsFromJSONLBuffer(buf: Buffer): Buffer
 function forEachParsedJSONLBufferEntry<T>(
   buf: Buffer,
   visit: (entry: T) => void,
+  logParseContent = true,
 ): void {
+  const parse = logParseContent ? jsonParse : JSON.parse
   const bufLen = buf.length
   let start = 0
 
@@ -2894,7 +4275,7 @@ function forEachParsedJSONLBufferEntry<T>(
     if (!line) continue
 
     try {
-      visit(jsonParse(line) as T)
+      visit(parse(line) as T)
     } catch {
       // Skip malformed lines
     }
@@ -3079,9 +4460,11 @@ function recoverOrphanedParallelToolResults(
     if (a.message.id) anchorByMsgId.set(a.message.id, a)
   }
 
-  // O(n) precompute: sibling groups and TR index.
-  // TRs indexed by parentUuid — insertMessageChain:~894 already wrote that
-  // as the srcUUID, and --fork-session strips srcUUID but keeps parentUuid.
+  // O(n) precompute: sibling groups and TR index. Prefer the result's
+  // sourceToolAssistantUUID over its write parent: a late parallel result can be
+  // parented to another result or an intermediate non-virtual message when the
+  // linear write chain has already moved past its assistant. The source uuid is
+  // the pairing authority; parentUuid is only the legacy/fork fallback.
   const siblingsByMsgId = new Map<string, TranscriptMessage[]>()
   const toolResultsByAsst = new Map<UUID, TranscriptMessage[]>()
   for (const m of messages.values()) {
@@ -3091,13 +4474,16 @@ function recoverOrphanedParallelToolResults(
       else siblingsByMsgId.set(m.message.id, [m])
     } else if (
       m.type === 'user' &&
-      m.parentUuid &&
       Array.isArray(m.message.content) &&
       m.message.content.some(b => b.type === 'tool_result')
     ) {
-      const group = toolResultsByAsst.get(m.parentUuid)
+      const ownerUuid = 'sourceToolAssistantUUID' in m && m.sourceToolAssistantUUID
+        ? m.sourceToolAssistantUUID
+        : m.parentUuid
+      if (!ownerUuid) continue
+      const group = toolResultsByAsst.get(ownerUuid)
       if (group) group.push(m)
-      else toolResultsByAsst.set(m.parentUuid, [m])
+      else toolResultsByAsst.set(ownerUuid, [m])
     }
   }
 
@@ -3189,7 +4575,7 @@ export function checkResumeConsistency(chain: Message[]): void {
 }
 
 /**
- * Builds a filie history snapshot chain from the conversation
+ * Builds a file history snapshot chain from the conversation
  */
 function buildFileHistorySnapshotChain(
   fileHistorySnapshots: Map<UUID, FileHistorySnapshotMessage>,
@@ -3252,6 +4638,7 @@ export async function loadTranscriptFromFile(
       contextCollapseSnapshot,
       leafUuids,
       contentReplacements,
+      codeModes,
       worktreeStates,
       goalStates,
       sessionBranches,
@@ -3300,6 +4687,7 @@ export async function loadTranscriptFromFile(
       worktreeSession: worktreeStates.has(sessionId)
         ? worktreeStates.get(sessionId)
         : undefined,
+      codeMode: codeModes.get(sessionId),
       goal: goalStates.get(sessionId),
       sessionBranch: sessionBranches.get(sessionId),
     }
@@ -3510,8 +4898,8 @@ async function trackSessionBranchingAnalytics(
 }
 
 export async function fetchLogs(limit?: number): Promise<LogOption[]> {
-  const projectDir = getProjectDir(getOriginalCwd())
-  const logs = await getSessionFilesLite(projectDir, limit, getOriginalCwd())
+  const projectDir = getProjectDir(getProjectRoot())
+  const logs = await getSessionFilesLite(projectDir, limit, getProjectRoot())
 
   await trackSessionBranchingAnalytics(logs)
 
@@ -3527,6 +4915,7 @@ function appendEntryToFile(
   entry: Record<string, unknown>,
 ): void {
   const fs = getFsImplementation()
+  if (project?.isDeletedSessionFile(fullPath)) return
   const line = jsonStringify(entry) + '\n'
   if (project?._deferSynchronousAppend(fullPath, line)) return
   fs.mkdirSync(dirname(fullPath), { mode: 0o700 })
@@ -3714,6 +5103,7 @@ export function restoreSessionMetadata(meta: {
   agentColor?: string
   agentSetting?: string
   mode?: 'coordinator' | 'normal'
+  codeMode?: boolean
   worktreeSession?: PersistedWorktreeSession | null
   prNumber?: number
   prUrl?: string
@@ -3730,6 +5120,7 @@ export function restoreSessionMetadata(meta: {
   if (meta.agentColor) project.currentSessionAgentColor = meta.agentColor
   if (meta.agentSetting) project.currentSessionAgentSetting = meta.agentSetting
   if (meta.mode) project.currentSessionMode = meta.mode
+  project.currentSessionCodeMode = meta.codeMode ?? false
   if (meta.worktreeSession !== undefined)
     project.currentSessionWorktree = meta.worktreeSession
   if (meta.prNumber !== undefined)
@@ -3739,7 +5130,10 @@ export function restoreSessionMetadata(meta: {
   // Unlike display-only metadata, absence of a goal-state entry means this
   // resumed session has no goal. Clear any cached goal so adopt/re-append
   // cannot persist a previous session's active goal into this transcript.
-  project.currentSessionGoal = meta.goal ?? undefined
+  // Keep an explicit null (the transcript's latest goal-state cleared it)
+  // as null rather than deleting the field: the clear is evidence, and a
+  // later snapshot merge must not resurrect the saved active goal over it.
+  project.currentSessionGoal = meta.goal
   // Branch lineage is structural metadata. Absence means this session is not
   // a branch, so clear stale branch cache before it can be re-appended.
   project.currentSessionBranch = meta.sessionBranch ?? undefined
@@ -3751,26 +5145,14 @@ export function restoreSessionMetadata(meta: {
  * from the previous session does not leak into the new one.
  */
 export function clearSessionMetadata(): void {
-  const project = getProject()
-  project.currentSessionTitle = undefined
-  project.currentSessionTag = undefined
-  project.currentSessionAgentName = undefined
-  project.currentSessionAgentColor = undefined
-  project.currentSessionLastPrompt = undefined
-  project.currentSessionAgentSetting = undefined
-  project.currentSessionMode = undefined
-  project.currentSessionWorktree = undefined
-  project.currentSessionPrNumber = undefined
-  project.currentSessionPrUrl = undefined
-  project.currentSessionPrRepository = undefined
-  project.currentSessionGoal = undefined
-  project.currentSessionBranch = undefined
+  getProject().clearSessionMetadata()
 }
 
 /**
  * Re-append cached session metadata (custom title, tag) to the end of the
  * transcript file. Call this after compaction so the metadata stays within
- * the 16KB tail window that readLiteMetadata reads during progressive loading.
+ * the bounded tail window (LITE_READ_BUF_SIZE) that readLiteMetadata scans
+ * during progressive loading.
  * Without this, enough post-compaction messages can push the metadata entry
  * out of the window, causing `--resume` to show the auto-generated firstPrompt
  * instead of the user-set session name.
@@ -3844,6 +5226,15 @@ export function saveMode(mode: 'coordinator' | 'normal'): void {
 }
 
 /**
+ * Record whether this interactive session uses Code Mode. The transcript
+ * metadata is the resume contract: a session must be resumed in the same
+ * orchestration mode that wrote it.
+ */
+export function saveCodeModeState(codeMode: boolean): void {
+  getProject().currentSessionCodeMode = codeMode
+}
+
+/**
  * Record the session's worktree state for --resume. Written to disk by
  * materializeSessionFile on the first user message and re-stamped by
  * reAppendSessionMetadata on exit. Pass null when exiting a worktree
@@ -3866,6 +5257,7 @@ export function saveWorktreeState(
         sessionId: worktreeSession.sessionId,
         tmuxSessionName: worktreeSession.tmuxSessionName,
         hookBased: worktreeSession.hookBased,
+        projectRootIsWorktree: worktreeSession.projectRootIsWorktree,
       }
     : null
   const project = getProject()
@@ -3905,13 +5297,34 @@ export function isLiteLog(log: LogOption): boolean {
 }
 
 /**
- * Loads full messages for a lite log by reading its JSONL file.
+ * Loads messages and resume metadata from a lite log or an explicit JSONL path.
  * Returns a new LogOption with populated messages array.
- * If the log is already full or loading fails, returns the original log.
+ * Explicit paths select the latest non-sidechain leaf and retain its session ID.
+ * If the log is already full or loading fails, returns the original/empty log.
+ * Set logParseContent to false to keep transcript bytes out of slow diagnostics.
  */
-export async function loadFullLog(log: LogOption): Promise<LogOption> {
+export async function loadFullLog(
+  source: LogOption | string,
+  opts?: { logParseContent?: boolean },
+): Promise<LogOption> {
+  // Explicit file resumes use the same metadata restoration as the picker.
+  // The leaf supplies their identity; filenames may have been renamed.
+  const fromPath = typeof source === 'string'
+  const log: LogOption = fromPath
+    ? {
+        fullPath: source,
+        date: '',
+        messages: [],
+        value: 0,
+        created: new Date(0),
+        modified: new Date(0),
+        firstPrompt: '',
+        messageCount: 0,
+        isSidechain: false,
+      }
+    : source
   // If already full, return as-is
-  if (!isLiteLog(log)) {
+  if (!fromPath && !isLiteLog(log)) {
     return log
   }
 
@@ -3934,6 +5347,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       prUrls,
       prRepositories,
       modes,
+      codeModes,
       worktreeStates,
       fileHistorySnapshots,
       attributionSnapshots,
@@ -3943,18 +5357,20 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       contextCollapseCommits,
       contextCollapseSnapshot,
       leafUuids,
-    } = await loadTranscriptFile(sessionFile)
+    } = await loadTranscriptFile(sessionFile, opts)
 
     if (messages.size === 0) {
       return log
     }
 
-    // Find the most recent user/assistant leaf message from the transcript
+    // Keep explicit-path resume on the main chain; preserve picker selection.
     const mostRecentLeaf = findLatestMessage(
       messages.values(),
       msg =>
         leafUuids.has(msg.uuid) &&
-        (msg.type === 'user' || msg.type === 'assistant'),
+        (fromPath
+          ? !msg.isSidechain
+          : msg.type === 'user' || msg.type === 'assistant'),
     )
     if (!mostRecentLeaf) {
       return log
@@ -3967,6 +5383,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
     const sessionId = mostRecentLeaf.sessionId as UUID | undefined
     return {
       ...log,
+      sessionId: fromPath ? sessionId : log.sessionId,
       messages: removeExtraFields(transcript),
       firstPrompt: extractFirstPrompt(transcript),
       messageCount: countVisibleMessages(transcript),
@@ -3979,6 +5396,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       agentColor: sessionId ? agentColors.get(sessionId) : log.agentColor,
       agentSetting: sessionId ? agentSettings.get(sessionId) : log.agentSetting,
       mode: sessionId ? (modes.get(sessionId) as LogOption['mode']) : log.mode,
+      codeMode: sessionId ? codeModes.get(sessionId) : log.codeMode,
       worktreeSession:
         sessionId && worktreeStates.has(sessionId)
           ? worktreeStates.get(sessionId)
@@ -4037,7 +5455,7 @@ export async function searchSessionsByCustomTitle(
 ): Promise<LogOption[]> {
   const { limit, exact } = options || {}
   // Use worktree-aware loading to search across same-repo sessions
-  const worktreePaths = await getWorktreePaths(getOriginalCwd())
+  const worktreePaths = await getWorktreePaths(getProjectRoot())
   const allStatLogs = await getStatOnlyLogsForWorktrees(worktreePaths)
   // Enrich all logs to access customTitle metadata
   const { logs } = await enrichLogs(allStatLogs, 0, allStatLogs.length)
@@ -4087,6 +5505,7 @@ const METADATA_TYPE_MARKERS = [
   '"type":"agent-color"',
   '"type":"agent-setting"',
   '"type":"mode"',
+  '"type":"code-mode"',
   '"type":"worktree-state"',
   '"type":"pr-link"',
   '"type":"goal-state"',
@@ -4442,7 +5861,7 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
  */
 export async function loadTranscriptFile(
   filePath: string,
-  opts?: { keepAllLeaves?: boolean },
+  opts?: { keepAllLeaves?: boolean; logParseContent?: boolean },
 ): Promise<{
   messages: Map<UUID, TranscriptMessage>
   summaries: Map<UUID, string>
@@ -4455,6 +5874,7 @@ export async function loadTranscriptFile(
   prUrls: Map<UUID, string>
   prRepositories: Map<UUID, string>
   modes: Map<UUID, string>
+  codeModes: Map<UUID, boolean>
   worktreeStates: Map<UUID, PersistedWorktreeSession | null>
   fileHistorySnapshots: Map<UUID, FileHistorySnapshotMessage>
   attributionSnapshots: Map<UUID, AttributionSnapshotMessage>
@@ -4477,6 +5897,7 @@ export async function loadTranscriptFile(
   const prUrls = new Map<UUID, string>()
   const prRepositories = new Map<UUID, string>()
   const modes = new Map<UUID, string>()
+  const codeModes = new Map<UUID, boolean>()
   const worktreeStates = new Map<UUID, PersistedWorktreeSession | null>()
   const fileHistorySnapshots = new Map<UUID, FileHistorySnapshotMessage>()
   const attributionSnapshots = new Map<UUID, AttributionSnapshotMessage>()
@@ -4508,7 +5929,7 @@ export async function loadTranscriptFile(
     let buf: Buffer | null = null
     let metadataLines: string[] | null = null
     let hasPreservedSegment = false
-    if (!isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP)) {
+    if (!isEnvTruthy(process.env.OPENCLAUDE_DISABLE_PRECOMPACT_SKIP)) {
       const { size } = await stat(filePath)
       if (size > SKIP_PRECOMPACT_THRESHOLD) {
         const scan = await readTranscriptForLoad(filePath, size)
@@ -4540,14 +5961,14 @@ export async function loadTranscriptFile(
     // preservedSegment (those messages keep their pre-compact parentUuid on
     // disk -- applyPreservedSegmentRelinks splices them in-memory AFTER
     // parse, so a pre-parse chain walk would drop them as orphans), and when
-    // CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP is set (that kill switch means
+    // OPENCLAUDE_DISABLE_PRECOMPACT_SKIP is set (that kill switch means
     // "load everything, skip nothing"; this is another skip-before-parse
     // optimization and the scan it depends on for hasPreservedSegment did
     // not run).
     if (
       !opts?.keepAllLeaves &&
       !hasPreservedSegment &&
-      !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP) &&
+      !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_PRECOMPACT_SKIP) &&
       buf.length > SKIP_PRECOMPACT_THRESHOLD
     ) {
       buf = walkChainBeforeParse(buf)
@@ -4580,6 +6001,8 @@ export async function loadTranscriptFile(
           agentSettings.set(entry.sessionId, entry.agentSetting)
         } else if (entry.type === 'mode' && entry.sessionId) {
           modes.set(entry.sessionId, entry.mode)
+        } else if (entry.type === 'code-mode' && entry.sessionId) {
+          codeModes.set(entry.sessionId, entry.codeMode)
         } else if (entry.type === 'worktree-state' && entry.sessionId) {
           worktreeStates.set(entry.sessionId, entry.worktreeSession)
         } else if (entry.type === 'pr-link' && entry.sessionId) {
@@ -4591,7 +6014,7 @@ export async function loadTranscriptFile(
         } else if (entry.type === 'session-branch' && entry.sessionId) {
           sessionBranches.set(entry.sessionId, entry)
         }
-      })
+      }, opts?.logParseContent)
     }
 
     // Bridge map for legacy progress entries: progress_uuid → progress_parent_uuid.
@@ -4648,6 +6071,8 @@ export async function loadTranscriptFile(
         agentSettings.set(entry.sessionId, entry.agentSetting)
       } else if (entry.type === 'mode' && entry.sessionId) {
         modes.set(entry.sessionId, entry.mode)
+      } else if (entry.type === 'code-mode' && entry.sessionId) {
+        codeModes.set(entry.sessionId, entry.codeMode)
       } else if (entry.type === 'worktree-state' && entry.sessionId) {
         worktreeStates.set(entry.sessionId, entry.worktreeSession)
       } else if (entry.type === 'pr-link' && entry.sessionId) {
@@ -4679,7 +6104,7 @@ export async function loadTranscriptFile(
       } else if (entry.type === 'marble-origami-snapshot') {
         contextCollapseSnapshot = entry
       }
-    })
+    }, opts?.logParseContent)
   } catch {
     // File doesn't exist or can't be read
   }
@@ -4712,6 +6137,20 @@ export async function loadTranscriptFile(
 
   // Find all terminal messages (messages with no children)
   const terminalMessages = allMessages.filter(msg => !parentUuids.has(msg.uuid))
+  const resolvedToolUseIds = new Set<string>()
+  for (const msg of allMessages) {
+    if (msg.type !== 'user' || !Array.isArray(msg.message.content)) continue
+    for (const block of msg.message.content) {
+      if (block.type === 'tool_result') resolvedToolUseIds.add(block.tool_use_id)
+    }
+  }
+  const isResumeLeafCandidate = (msg: TranscriptMessage): boolean => {
+    if ((msg.type !== 'user' && msg.type !== 'assistant') || msg.isVirtual === true) return false
+    if (msg.type !== 'assistant' || !Array.isArray(msg.message.content)) return true
+    return msg.message.content.every(block =>
+      block.type !== 'tool_use' || resolvedToolUseIds.has(block.id),
+    )
+  }
 
   const leafUuids = new Set<UUID>()
   let hasCycle = false
@@ -4721,7 +6160,7 @@ export async function loadTranscriptFile(
     // (these are mid-conversation nodes, not dead ends)
     const hasUserAssistantChild = new Set<UUID>()
     for (const msg of allMessages) {
-      if (msg.parentUuid && (msg.type === 'user' || msg.type === 'assistant')) {
+      if (msg.parentUuid && isResumeLeafCandidate(msg)) {
         hasUserAssistantChild.add(msg.parentUuid)
       }
     }
@@ -4739,7 +6178,7 @@ export async function loadTranscriptFile(
           break
         }
         seen.add(current.uuid)
-        if (current.type === 'user' || current.type === 'assistant') {
+        if (isResumeLeafCandidate(current)) {
           if (!hasUserAssistantChild.has(current.uuid)) {
             leafUuids.add(current.uuid)
           }
@@ -4762,7 +6201,7 @@ export async function loadTranscriptFile(
           break
         }
         seen.add(current.uuid)
-        if (current.type === 'user' || current.type === 'assistant') {
+        if (isResumeLeafCandidate(current)) {
           leafUuids.add(current.uuid)
           break
         }
@@ -4789,6 +6228,7 @@ export async function loadTranscriptFile(
     prUrls,
     prRepositories,
     modes,
+    codeModes,
     worktreeStates,
     fileHistorySnapshots,
     attributionSnapshots,
@@ -4803,14 +6243,42 @@ export async function loadTranscriptFile(
 }
 
 /**
+ * Resolved transcript destination whose message UUIDs `getSessionMessages`
+ * caches: the file a session's messages are read from and written to.
+ * For the current session that is `getTranscriptPath()` — the pinned
+ * pointer when one is established — so the dedup set always matches the
+ * file `recordTranscript` and `appendEntry` write to. For any other
+ * session it is the project-directory derivation `loadSessionFile` has
+ * always used. One helper, so the memo key, the load, and the priming
+ * can never drift apart: two sessions sharing an id in different
+ * project directories resolve to different destinations and never
+ * share a UUID set (#2489).
+ */
+function sessionMessagesDestination(sessionId: UUID): string {
+  if (sessionId === getSessionId()) return getTranscriptPath()
+  return join(
+    getSessionProjectDir() ?? getProjectDir(getProjectRoot()),
+    `${sessionId}.jsonl`,
+  )
+}
+
+/**
  * Loads all messages, summaries, file history snapshots, and attribution snapshots from a specific session file.
  */
-async function loadSessionFile(sessionId: UUID): Promise<{
+async function loadSessionFile(
+  sessionId: UUID,
+  // Callers that already resolved the destination pass it in so the load
+  // reads exactly that file: a switchSession during the read must not move
+  // the load (or the priming in getLastSessionLog) to another directory's
+  // transcript. Defaults to the same resolution as before.
+  destination: string = sessionMessagesDestination(sessionId),
+): Promise<{
   messages: Map<UUID, TranscriptMessage>
   summaries: Map<UUID, string>
   customTitles: Map<UUID, string>
   tags: Map<UUID, string>
   agentSettings: Map<UUID, string>
+  codeModes: Map<UUID, boolean>
   worktreeStates: Map<UUID, PersistedWorktreeSession | null>
   fileHistorySnapshots: Map<UUID, FileHistorySnapshotMessage>
   attributionSnapshots: Map<UUID, AttributionSnapshotMessage>
@@ -4820,31 +6288,52 @@ async function loadSessionFile(sessionId: UUID): Promise<{
   contextCollapseCommits: ContextCollapseCommitEntry[]
   contextCollapseSnapshot: ContextCollapseSnapshotEntry | undefined
 }> {
-  const sessionFile = join(
-    getSessionProjectDir() ?? getProjectDir(getOriginalCwd()),
-    `${sessionId}.jsonl`,
-  )
-  return loadTranscriptFile(sessionFile)
+  return loadTranscriptFile(destination)
+}
+
+type SessionMessageIndex = {
+  uuids: Set<UUID>
+  parents: Map<UUID, UUID | null>
+}
+
+function buildSessionMessageIndex(
+  messages: Map<UUID, TranscriptMessage>,
+): SessionMessageIndex {
+  const index: SessionMessageIndex = {
+    uuids: new Set(messages.keys()),
+    parents: new Map(),
+  }
+  for (const [uuid, message] of messages) {
+    index.parents.set(uuid, message.parentUuid ?? null)
+  }
+  return index
 }
 
 /**
- * Gets message UUIDs for a specific session without loading all sessions.
- * Memoized to avoid re-reading the same session file multiple times.
+ * Gets message UUIDs and persisted parents for a specific session without
+ * loading all sessions. Memoized per resolved transcript destination, not
+ * per session id, to avoid re-reading the same session file multiple times.
+ * The same id in two project directories is two destinations, so each keeps
+ * its own index.
  */
-const getSessionMessages = memoize(
-  async (sessionId: UUID): Promise<Set<UUID>> => {
+const getSessionMessageIndex = memoize(
+  async (sessionId: UUID): Promise<SessionMessageIndex> => {
     const { messages } = await loadSessionFile(sessionId)
-    return new Set(messages.keys())
+    return buildSessionMessageIndex(messages)
   },
-  (sessionId: UUID) => sessionId,
+  (sessionId: UUID) => sessionMessagesDestination(sessionId),
 )
+
+async function getSessionMessages(sessionId: UUID): Promise<Set<UUID>> {
+  return (await getSessionMessageIndex(sessionId)).uuids
+}
 
 /**
  * Clear the memoized session messages cache.
  * Call after compaction when old message UUIDs are no longer valid.
  */
 export function clearSessionMessagesCache(): void {
-  getSessionMessages.cache.clear?.()
+  getSessionMessageIndex.cache.clear?.()
 }
 
 /**
@@ -4861,6 +6350,15 @@ export async function doesMessageExistInSession(
 export async function getLastSessionLog(
   sessionId: UUID,
 ): Promise<LogOption | null> {
+  // Pin the destination before the load: a switchSession during the read
+  // changes what sessionMessagesDestination resolves to, and priming under
+  // the new directory's key would install this file's UUIDs there — a later
+  // recordTranscript into the new directory would then skip entries its
+  // transcript does not contain (#2489). The load, the priming, and the
+  // returned fullPath all use this one value, so they can never drift apart:
+  // resolving fullPath after the await would pair the old directory's
+  // messages with the new directory's transcript path.
+  const destination = sessionMessagesDestination(sessionId)
   // Single read: load all session data at once instead of reading the file twice
   const {
     messages,
@@ -4868,6 +6366,7 @@ export async function getLastSessionLog(
     customTitles,
     tags,
     agentSettings,
+    codeModes,
     worktreeStates,
     fileHistorySnapshots,
     attributionSnapshots,
@@ -4876,17 +6375,19 @@ export async function getLastSessionLog(
     sessionBranches,
     contextCollapseCommits,
     contextCollapseSnapshot,
-  } = await loadSessionFile(sessionId)
+  } = await loadSessionFile(sessionId, destination)
   if (messages.size === 0) return null
   // Prime getSessionMessages cache so recordTranscript (called after REPL
   // mount on --resume) skips a second full file load. -170~227ms on large sessions.
   // Guard: only prime if cache is empty. Mid-session callers (e.g. IssueFeedback)
   // may call getLastSessionLog on the current session — overwriting a live cache
   // with a stale disk snapshot would lose unflushed UUIDs and break dedup.
-  if (!getSessionMessages.cache.has(sessionId)) {
-    getSessionMessages.cache.set(
-      sessionId,
-      Promise.resolve(new Set(messages.keys())),
+  // The cache is keyed by resolved transcript destination, so prime under
+  // the same destination the load read from.
+  if (!getSessionMessageIndex.cache.has(destination)) {
+    getSessionMessageIndex.cache.set(
+      destination,
+      Promise.resolve(buildSessionMessageIndex(messages)),
     )
   }
 
@@ -4909,12 +6410,13 @@ export async function getLastSessionLog(
       customTitle,
       buildFileHistorySnapshotChain(fileHistorySnapshots, transcript),
       tag,
-      getTranscriptPathForSession(sessionId),
+      destination,
       buildAttributionSnapshotChain(attributionSnapshots, transcript),
       agentSetting,
       contentReplacements.get(sessionId) ?? [],
     ),
     worktreeSession: worktreeStates.get(sessionId),
+    codeMode: codeModes.get(sessionId),
     goal: goalStates.get(sessionId),
     sessionBranch: sessionBranches.get(sessionId),
     contextCollapseCommits: contextCollapseCommits.filter(
@@ -5113,7 +6615,7 @@ async function getStatOnlyLogsForWorktrees(
   const projectsDir = getProjectsDir()
 
   if (worktreePaths.length <= 1) {
-    const cwd = getOriginalCwd()
+    const cwd = getProjectRoot()
     const projectDir = getProjectDir(cwd)
     return getSessionFilesLite(projectDir, undefined, cwd)
   }
@@ -5147,8 +6649,8 @@ async function getStatOnlyLogsForWorktrees(
     logForDebugging(
       `Failed to read projects dir ${projectsDir}, falling back to current project: ${e}`,
     )
-    const projectDir = getProjectDir(getOriginalCwd())
-    return getSessionFilesLite(projectDir, limit, getOriginalCwd())
+    const projectDir = getProjectDir(getProjectRoot())
+    return getSessionFilesLite(projectDir, limit, getProjectRoot())
   }
 
   for (const dirent of allDirents) {
@@ -5187,9 +6689,8 @@ export async function getAgentTranscript(agentId: AgentId): Promise<{
   messages: Message[]
   contentReplacements: ContentReplacementRecord[]
 } | null> {
-  const agentFile = getAgentTranscriptPath(agentId)
-
   try {
+    const agentFile = await getAgentTranscriptReadPath(agentId)
     const { messages, agentContentReplacements } =
       await loadTranscriptFile(agentFile)
 
@@ -5322,7 +6823,7 @@ export async function loadAllSubagentTranscriptsFromDisk(): Promise<{
   [agentId: string]: Message[]
 }> {
   const subagentsDir = join(
-    getSessionProjectDir() ?? getProjectDir(getOriginalCwd()),
+    getSessionProjectDir() ?? getProjectDir(getProjectRoot()),
     getSessionId(),
     'subagents',
   )
@@ -5353,7 +6854,7 @@ export function isLoggableMessage(m: Message): boolean {
   if (m.type === 'attachment' && getUserType() !== 'ant') {
     if (
       m.attachment.type === 'hook_additional_context' &&
-      isEnvTruthy(process.env.CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT)
+      isEnvTruthy(process.env.OPENCLAUDE_SAVE_HOOK_ADDITIONAL_CONTEXT)
     ) {
       return true
     }
@@ -5377,14 +6878,15 @@ function collectReplIds(messages: readonly Message[]): Set<string> {
 }
 
 /**
- * For external users, make REPL invisible in the persisted transcript: strip
- * REPL tool_use/tool_result pairs and promote isVirtual messages to real. On
- * --resume the model then sees a coherent native-tool-call history (assistant
- * called Bash, got result, called Read, got result) without the REPL wrapper.
- * Ant transcripts keep the wrapper so /share training data sees REPL usage.
+ * Legacy upstream REPL transcripts were hidden from external users by
+ * stripping REPL tool_use/tool_result pairs and promoting isVirtual messages
+ * to real messages. Code Mode must not use that transform: its transcript is
+ * the audit record, so the outer script and the virtual inner tool provenance
+ * both persist unchanged. The legacy transform remains only for a non-Code
+ * Mode session that somehow contains legacy REPL rows.
  *
  * replIds is pre-collected from the FULL session array, not the slice being
- * transformed — recordTranscript receives incremental slices where the REPL
+ * transformed. recordTranscript receives incremental slices where the REPL
  * tool_use (earlier render) and its tool_result (later render, after async
  * execution) land in separate calls. A fresh per-call Set would miss the id
  * and leave an orphaned tool_result on disk.
@@ -5448,7 +6950,7 @@ export function cleanMessagesForLogging(
   allMessages: readonly Message[] = messages,
 ): Transcript {
   const filtered = messages.filter(isLoggableMessage) as Transcript
-  return getUserType() !== 'ant'
+  return getUserType() !== 'ant' && !isReplModeEnabled()
     ? transformMessagesForExternalTranscript(
         filtered,
         collectReplIds(allMessages),
@@ -5680,6 +7182,7 @@ export async function loadAllLogsFromSessionFile(
     prUrls,
     prRepositories,
     modes,
+    codeModes,
     fileHistorySnapshots,
     attributionSnapshots,
     contentReplacements,
@@ -5744,6 +7247,7 @@ export async function loadAllLogsFromSessionFile(
       agentColor: agentColors.get(sessionId),
       agentSetting: agentSettings.get(sessionId),
       mode: modes.get(sessionId) as LogOption['mode'],
+      codeMode: codeModes.get(sessionId),
       prNumber: prNumbers.get(sessionId),
       prUrl: prUrls.get(sessionId),
       prRepository: prRepositories.get(sessionId),
@@ -5902,7 +7406,6 @@ export async function readLiteMetadata(
  */
 function extractFirstPromptFromChunk(chunk: string): string {
   let start = 0
-  let hasTickMessages = false
   let firstCommandFallback = ''
   while (start < chunk.length) {
     const newlineIdx = chunk.indexOf('\n', start)
@@ -5972,11 +7475,6 @@ function extractFirstPromptFromChunk(chunk: string): string {
         if (bashInput) return `! ${bashInput}`
 
         if (SKIP_FIRST_PROMPT_PATTERN.test(result)) {
-          if (
-            (feature('PROACTIVE') || feature('KAIROS')) &&
-            result.startsWith(`<${TICK_TAG}>`)
-          )
-            hasTickMessages = true
           continue
         }
         if (result.length > 200) {
@@ -5991,10 +7489,6 @@ function extractFirstPromptFromChunk(chunk: string): string {
   // Session started with a slash command but had no subsequent real message —
   // use the clean command name so the session still appears in the resume picker
   if (firstCommandFallback) return firstCommandFallback
-  // Proactive sessions have only tick messages — give them a synthetic prompt
-  // so they're not filtered out by enrichLogs
-  if ((feature('PROACTIVE') || feature('KAIROS')) && hasTickMessages)
-    return 'Proactive session'
   return ''
 }
 

@@ -49,7 +49,6 @@ export function isNormalLocalUserPrompt(command: QueuedCommand): boolean {
     typeof command.preExpansionValue === 'string' &&
     !command.preExpansionValue.trimStart().startsWith('/') &&
     command.skipSlashCommands !== true &&
-    command.bridgeOrigin !== true &&
     command.isMeta !== true &&
     command.origin === undefined &&
     command.slashCommandOverride === undefined &&
@@ -567,7 +566,6 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
           ideSelection: isFirst ? ideSelection : undefined,
           skipSlashCommands: cmd.skipSlashCommands,
           slashCommandOverride: cmd.slashCommandOverride,
-          bridgeOrigin: cmd.bridgeOrigin,
           isMeta: cmd.isMeta,
           skipAttachments: !isFirst,
         })

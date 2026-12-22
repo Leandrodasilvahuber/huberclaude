@@ -4,14 +4,7 @@
 
 export type AuthMode = 'api-key' | 'oauth' | 'adc' | 'token' | 'none'
 
-export type TransportKind =
-  | 'anthropic-native'
-  | 'anthropic-proxy'
-  | 'openai-compatible'
-  | 'local'
-  | 'gemini-native'
-  | 'bedrock'
-  | 'vertex'
+export type TransportKind = 'openai-compatible'
 
 export type OpenAIShimTokenField = 'max_tokens' | 'max_completion_tokens'
 export type OpenAIShimAuthScheme = 'bearer' | 'raw'
@@ -32,6 +25,8 @@ export interface OpenAIShimTransportConfig {
   supportsApiFormatSelection?: boolean
   defaultApiFormat?: 'chat_completions' | 'responses' | 'responses_compat'
   requiredApiFormat?: 'chat_completions' | 'responses' | 'responses_compat'
+  /** Chat Completions tool calls cannot carry an active reasoning effort. */
+  suppressReasoningWithChatTools?: boolean
   supportsAuthHeaders?: boolean
   ui?: OpenAIShimUiConfig
   defaultAuthHeader?: OpenAIShimAuthHeaderConfig

@@ -101,10 +101,8 @@ type Output = z.input<ReturnType<typeof outputSchema>>;
 export function AgentPromptDisplay(t0) {
   const $ = _c(3);
   const {
-    prompt,
-    dim: t1
+    prompt
   } = t0;
-  t1 === undefined ? false : t1;
   let t2;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t2 = <Text color="success" bold={true}>Prompt:</Text>;
@@ -155,11 +153,6 @@ export function AgentResponseDisplay(t0) {
 function _temp(block, index) {
   return <Box key={index} paddingLeft={2} marginTop={index === 0 ? 0 : 1}><Markdown>{block.text}</Markdown></Box>;
 }
-type VerboseAgentTranscriptProps = {
-  progressMessages: ProgressMessage<Progress>[];
-  tools: Tools;
-  verbose: boolean;
-};
 function VerboseAgentTranscript(t0) {
   const $ = _c(15);
   const {
@@ -280,6 +273,8 @@ export function renderToolResultMessage(data: Output, progressMessagesForMessage
     content: completionMessage,
     usage: {
       ...usage,
+      output_tokens_details: null,
+      fallback_credit: null,
       inference_geo: null,
       iterations: null,
       speed: null

@@ -1,14 +1,9 @@
-import { feature } from 'bun:bundle'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
-import { logEvent } from '../../services/analytics/index.js'
 import {
-  checkSemantics,
   parseForSecurityFromAst,
   type ParseForSecurityResult,
   type Redirect,
   type SimpleCommand,
 } from '../../utils/bash/ast.js'
-import { splitCommand_DEPRECATED } from '../../utils/bash/commands.js'
 import {
   PARSE_ABORTED,
   parseCommandRaw,
@@ -23,7 +18,6 @@ import {
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 
-const splitCommand = splitCommand_DEPRECATED
 
 export type LegacyShellParseAnalysis =
   | { kind: 'not-run' }
@@ -69,17 +63,13 @@ export async function analyzeBashCommand(
   command: string,
 ): Promise<BashCommandAnalysis> {
   const injectionCheckDisabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK,
+    process.env.OPENCLAUDE_DISABLE_COMMAND_INJECTION_CHECK,
   )
-  const shadowEnabled = feature('TREE_SITTER_BASH_SHADOW')
-    ? getFeatureValue_CACHED_MAY_BE_STALE('tengu_birch_trellis', true)
-    : false
+  const shadowEnabled = false
 
   let astRoot: Node | null | typeof PARSE_ABORTED = injectionCheckDisabled
     ? null
-    : feature('TREE_SITTER_BASH_SHADOW') && !shadowEnabled
-      ? null
-      : await parseCommandRaw(command)
+    : await parseCommandRaw(command)
 
   let astResult: ParseForSecurityResult = astRoot
     ? parseForSecurityFromAst(command, astRoot)
@@ -88,39 +78,6 @@ export async function analyzeBashCommand(
   let astRedirects: Redirect[] | undefined
   let astCommands: SimpleCommand[] | undefined
   let shadowLegacySubs: string[] | undefined
-
-  if (feature('TREE_SITTER_BASH_SHADOW')) {
-    const available = astResult.kind !== 'parse-unavailable'
-    let tooComplex = false
-    let semanticFail = false
-    let subsDiffer = false
-    if (available) {
-      tooComplex = astResult.kind === 'too-complex'
-      semanticFail =
-        astResult.kind === 'simple' && !checkSemantics(astResult.commands).ok
-      const tsSubs =
-        astResult.kind === 'simple'
-          ? astResult.commands.map(c => c.text)
-          : undefined
-      const legacySubs = splitCommand(command)
-      shadowLegacySubs = legacySubs
-      subsDiffer =
-        tsSubs !== undefined &&
-        (tsSubs.length !== legacySubs.length ||
-          tsSubs.some((s, i) => s !== legacySubs[i]))
-    }
-    logEvent('tengu_tree_sitter_shadow', {
-      available,
-      astTooComplex: tooComplex,
-      astSemanticFail: semanticFail,
-      subsDiffer,
-      injectionCheckDisabled,
-      killswitchOff: !shadowEnabled,
-      cmdOverLength: command.length > 10000,
-    })
-    astResult = { kind: 'parse-unavailable' }
-    astRoot = null
-  }
 
   if (astResult.kind === 'simple') {
     astSubcommands = astResult.commands.map(c => c.text)

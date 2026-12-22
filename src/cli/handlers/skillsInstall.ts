@@ -68,7 +68,7 @@ class RemoteSourceHttpError extends Error {
 }
 
 const DEFAULT_SKILLS_REGISTRY_URL =
-  'https://raw.githubusercontent.com/Gitlawb/openclaude-skills/main/registry.json'
+  'https://raw.githubusercontent.com/Twigpine/openclaude-skills/main/registry.json'
 const VALID_INSTALL_SKILL_NAME = /^[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*$/
 const MAX_INSTALL_SKILL_NAME_LENGTH = 120
 const REMOTE_SOURCE_TIMEOUT_MS = 30_000
@@ -471,7 +471,7 @@ function assertCompatibleOpenClaudeVersion(entry: SkillRegistryEntry, spec: stri
 
   if (lt(current, required)) {
     throw new Error(
-      `Skill "${spec}" requires OpenClaude ${required.version} or newer. Current version is ${current.version}.`,
+      `Skill "${spec}" requires HuberClaude ${required.version} or newer. Current version is ${current.version}.`,
     )
   }
 
@@ -483,10 +483,10 @@ function trustInstallWarning(trust: string): string | null {
     return null
   }
   if (trust === 'verified') {
-    return 'Warning: this verified community skill was reviewed, but is not maintained as an official OpenClaude skill.'
+    return 'Warning: this verified community skill was reviewed, but is not maintained as an official HuberClaude skill.'
   }
   if (trust === 'community') {
-    return 'Warning: this community skill passed registry validation, but may not be deeply reviewed or maintained by OpenClaude maintainers.'
+    return 'Warning: this community skill passed registry validation, but may not be deeply reviewed or maintained by HuberClaude maintainers.'
   }
   if (trust === 'deprecated') {
     return 'Warning: this skill is marked deprecated. Install only if you intentionally need this older workflow.'
@@ -776,7 +776,7 @@ export async function skillsInstallHandler(
       console.log(`Tools required: ${candidate.toolsRequired.join(', ')}`)
     }
     if (candidate.minOpenClaudeVersion) {
-      console.log(`Requires OpenClaude: >= ${candidate.minOpenClaudeVersion}`)
+      console.log(`Requires HuberClaude: >= ${candidate.minOpenClaudeVersion}`)
     }
     console.log(`Target: ${getDisplayPath(targetDir)}`)
 

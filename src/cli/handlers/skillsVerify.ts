@@ -333,7 +333,7 @@ export async function skillsVerifyHandler(options: VerifyOptions = {}): Promise<
     args.push('--ci', '--policy', options.policy)
   }
   // Print the binary that runs: verify does not check its version, and an
-  // eyebrow older than 0.4.4 has no OpenClaude discovery.
+  // eyebrow older than 0.4.4 has no HuberClaude discovery.
   console.log(`Running ${binary} ${args.join(' ')} in ${getDisplayPath(projectDir)}`)
   let exitCode: number
   try {

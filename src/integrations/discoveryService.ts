@@ -14,7 +14,6 @@ import { resolveRouteIdFromBaseUrl } from './index.js'
 import { filterAvailableCatalogEntries } from './registry.js'
 import {
   getRouteDescriptor,
-  isCanonicalApismartInferenceBaseUrl,
   resolveActiveRouteIdFromEnv,
   resolveRouteCredentialValue,
 } from './routeMetadata.js'
@@ -23,7 +22,6 @@ import {
   listOpenAICompatibleModels,
 } from '../utils/providerDiscovery.js'
 import { firstUsableCredential, hasInvalidCredentialPlaceholder } from '../services/api/credentialPool.js'
-import { parseCustomHeadersEnv } from '../utils/providerCustomHeaders.js'
 import { isEssentialTrafficOnly } from '../utils/privacyLevel.js'
 
 export type RouteDiscoveryResult = {
@@ -38,7 +36,7 @@ export type RouteDiscoveryResult = {
 function shouldSkipNonessentialDiscoveryTraffic(): boolean {
   return (
     isEssentialTrafficOnly() ||
-    Boolean(process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)
+    Boolean(process.env.OPENCLAUDE_DISABLE_NONESSENTIAL_TRAFFIC)
   )
 }
 
@@ -49,7 +47,7 @@ function getRouteCatalog(routeId: string): ModelCatalogConfig | null {
 export function resolveDiscoveryRouteIdFromBaseUrl(
   baseUrl?: string,
 ): string | null {
-  return resolveRouteIdFromBaseUrl(baseUrl, { requireDiscovery: true })
+  return resolveRouteIdFromBaseUrl(baseUrl)
 }
 
 function getCatalogEntries(
@@ -118,6 +116,7 @@ function fingerprintDiscoveryCachePartition(value: unknown): string {
 export function getDiscoveryCacheKey(
   routeId: string,
   options?: {
+    processEnv?: NodeJS.ProcessEnv
     baseUrl?: string
     apiKey?: string
     cacheKey?: string
@@ -146,21 +145,51 @@ function getRouteBaseUrl(
   return options?.baseUrl ?? getRouteDescriptor(routeId)?.defaultBaseUrl
 }
 
+function supportsCustomDiscoveryAuth(routeId: string): boolean {
+  return routeId === 'custom'
+}
+
+// Keep configurable authentication identical for requests and cache readers.
+function getCustomDiscoveryAuth(
+  routeId: string,
+  options?: { apiKey?: string; baseUrl?: string; processEnv?: NodeJS.ProcessEnv },
+): Record<string, string> | undefined {
+  if (!supportsCustomDiscoveryAuth(routeId)) return undefined
+  const env = options?.processEnv ?? process.env
+  const name = env.OPENAI_AUTH_HEADER?.trim()
+  if (!name || !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(name)) return undefined
+  const explicitValue = env.OPENAI_AUTH_HEADER_VALUE?.trim()
+  if (explicitValue && /[\r\n]/.test(explicitValue)) {
+    throw new Error('OPENAI_AUTH_HEADER_VALUE must not contain CR/LF characters')
+  }
+  const value =
+    explicitValue ||
+    firstUsableCredential(options?.apiKey) ||
+    firstUsableCredential(
+      resolveRouteCredentialValue({
+        routeId,
+        baseUrl: options?.baseUrl,
+        processEnv: env,
+      }),
+    )
+  const scheme = env.OPENAI_AUTH_SCHEME
+  const bearer =
+    scheme === 'bearer' ||
+    (scheme !== 'raw' && name.toLowerCase() === 'authorization')
+  return value ? { [name]: bearer ? `Bearer ${value}` : value } : {}
+}
+
 function getRouteDiscoveryApiKey(
   routeId: string,
-  options?: { baseUrl?: string; apiKey?: string },
+  options?: {
+    processEnv?: NodeJS.ProcessEnv
+    baseUrl?: string
+    apiKey?: string
+  },
 ): string | undefined {
-  const baseUrl = getRouteBaseUrl(routeId, options)
-  // ApiSmart's dedicated token must never be used for an overridden discovery
-  // URL. Apply the same exact inference-endpoint boundary used by requests and
-  // profiles before considering either a caller-provided or ambient key.
-  if (
-    routeId === 'apismart' &&
-    !isCanonicalApismartInferenceBaseUrl(baseUrl)
-  ) {
-    return undefined
-  }
+  if (getCustomDiscoveryAuth(routeId, options)) return undefined
 
+  const baseUrl = getRouteBaseUrl(routeId, options)
   if (hasInvalidCredentialPlaceholder(options?.apiKey)) {
     return undefined
   }
@@ -174,14 +203,19 @@ function getRouteDiscoveryApiKey(
     resolveRouteCredentialValue({
       routeId,
       baseUrl,
-      processEnv: process.env,
+      processEnv: options?.processEnv ?? process.env,
     }),
   )
 }
 
 export function getRouteDiscoveryHeaders(
   routeId: string,
-  options?: { baseUrl?: string; headers?: Record<string, string> },
+  options?: {
+    processEnv?: NodeJS.ProcessEnv
+    apiKey?: string
+    baseUrl?: string
+    headers?: Record<string, string>
+  },
 ): Record<string, string> | undefined {
   const transportConfig = getRouteDescriptor(routeId)?.transportConfig
   const descriptorHeaders = {
@@ -193,7 +227,17 @@ export function getRouteDiscoveryHeaders(
     ...(options?.headers ?? {}),
   }
 
-  return Object.keys(headers).length > 0 ? headers : undefined
+  const customAuth = getCustomDiscoveryAuth(routeId, options)
+  const requestHeaders = { ...headers }
+  for (const [name, value] of Object.entries(customAuth ?? {})) {
+    for (const existingName of Object.keys(requestHeaders)) {
+      if (existingName.toLowerCase() === name.toLowerCase()) {
+        delete requestHeaders[existingName]
+      }
+    }
+    requestHeaders[name] = value
+  }
+  return Object.keys(requestHeaders).length > 0 ? requestHeaders : undefined
 }
 
 function toDiscoveredModelEntry(modelId: string): ModelCatalogEntry {
@@ -247,6 +291,7 @@ function dedupeDiscoveredEntries(
 async function runDiscovery(
   routeId: string,
   options?: {
+    processEnv?: NodeJS.ProcessEnv
     baseUrl?: string
     apiKey?: string
     headers?: Record<string, string>
@@ -265,6 +310,7 @@ async function runDiscovery(
           baseUrl: getRouteBaseUrl(routeId, options),
           apiKey: getRouteDiscoveryApiKey(routeId, options),
           headers: getRouteDiscoveryHeaders(routeId, options),
+          path: discovery.path,
         })
         if (rawModels === null) {
           return null
@@ -283,6 +329,7 @@ async function runDiscovery(
         baseUrl: getRouteBaseUrl(routeId, options),
         apiKey: getRouteDiscoveryApiKey(routeId, options),
         headers: getRouteDiscoveryHeaders(routeId, options),
+        path: discovery.path,
       })
       return models?.map(model => toDiscoveredModelEntry(model)) ?? null
     }
@@ -295,6 +342,7 @@ async function runDiscovery(
 export async function discoverModelsForRoute(
   routeId: string,
   options?: {
+    processEnv?: NodeJS.ProcessEnv
     baseUrl?: string
     apiKey?: string
     headers?: Record<string, string>
@@ -422,6 +470,7 @@ export async function discoverModelsForRoute(
 export async function refreshStartupDiscoveryForRoute(
   routeId: string,
   options?: {
+    processEnv?: NodeJS.ProcessEnv
     baseUrl?: string
     apiKey?: string
     headers?: Record<string, string>
@@ -451,7 +500,7 @@ export async function refreshStartupDiscoveryForRoute(
   }
 
   return discoverModelsForRoute(routeId, {
-    ...options,
+    ...cachedOptions,
     forceRefresh: true,
   })
 }
@@ -459,7 +508,6 @@ export async function refreshStartupDiscoveryForRoute(
 export async function refreshStartupDiscoveryForActiveRoute(
   options?: {
     processEnv?: NodeJS.ProcessEnv
-    activeProfileProvider?: string
     baseUrl?: string
     apiKey?: string
     headers?: Record<string, string>
@@ -470,21 +518,12 @@ export async function refreshStartupDiscoveryForActiveRoute(
     options?.baseUrl ??
     processEnv.OPENAI_BASE_URL ??
     processEnv.OPENAI_API_BASE
-  const routeId =
-    resolveActiveRouteIdFromEnv(processEnv, {
-      activeProfileProvider: options?.activeProfileProvider,
-    }) ??
-    resolveRouteIdFromBaseUrl(baseUrl)
-
-  if (!routeId || routeId === 'anthropic') {
-    return null
-  }
+  const routeId = resolveActiveRouteIdFromEnv(processEnv)
 
   return refreshStartupDiscoveryForRoute(routeId, {
+    processEnv,
     baseUrl,
-    headers:
-      options?.headers ??
-      parseCustomHeadersEnv(processEnv.ANTHROPIC_CUSTOM_HEADERS),
+    headers: options?.headers,
     apiKey: hasInvalidCredentialPlaceholder(options?.apiKey)
       ? undefined
       : firstUsableCredential(options?.apiKey) ??
@@ -493,7 +532,6 @@ export async function refreshStartupDiscoveryForActiveRoute(
             routeId,
             baseUrl,
             processEnv,
-            activeProfileProvider: options?.activeProfileProvider,
           }),
         ),
   })

@@ -4,7 +4,7 @@ import {
   releaseEnvMutex,
   type MutexAcquireOptions,
   type MutexAcquireResult,
-} from '../entrypoints/sdk/shared.js'
+} from './envMutex.js'
 
 type AcquireEnvMutex = (
   options?: MutexAcquireOptions,

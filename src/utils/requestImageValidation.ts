@@ -23,21 +23,6 @@ export class RequestImageDimensionsError extends ImageResizeError {
   }
 }
 
-export function usesAnthropicImageLimits(options: {
-  apiProvider: string
-  isFirstPartyBaseUrl: boolean
-  isGithubNativeAnthropic: boolean
-  hasProviderOverride: boolean
-}): boolean {
-  return !options.hasProviderOverride && (
-    (options.apiProvider === 'firstParty' && options.isFirstPartyBaseUrl) ||
-    options.apiProvider === 'bedrock' ||
-    options.apiProvider === 'vertex' ||
-    options.apiProvider === 'foundry' ||
-    options.isGithubNativeAnthropic
-  )
-}
-
 /** Validate the final, pruned request, including images restored from history. */
 export async function prepareImagesForAnthropicRequest<
   T extends { content: unknown } | { message: { content: unknown } },

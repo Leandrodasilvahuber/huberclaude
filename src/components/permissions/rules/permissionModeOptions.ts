@@ -1,4 +1,3 @@
-import { feature } from 'bun:bundle'
 
 import type { OptionWithDescription } from '../../../components/CustomSelect/select.js'
 import type { ToolPermissionContext } from '../../../Tool.js'
@@ -33,13 +32,6 @@ export function getManageablePermissionModes(
   context: ToolPermissionContext,
 ): ManageablePermissionMode[] {
   const modes: ManageablePermissionMode[] = ['default', 'acceptEdits', 'plan']
-
-  if (
-    feature('TRANSCRIPT_CLASSIFIER') &&
-    (context.isAutoModeAvailable || context.mode === 'auto')
-  ) {
-    modes.push('auto')
-  }
 
   modes.push('bypassPermissions', 'fullAccess')
 

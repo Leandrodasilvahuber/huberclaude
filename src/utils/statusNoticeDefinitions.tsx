@@ -7,14 +7,11 @@ import { getCwd } from './cwd.js';
 import { relative } from 'path';
 import { formatNumber } from './format.js';
 import type { getGlobalConfig } from './config.js';
-import { getAnthropicApiKeyWithSource, getApiKeyFromConfigOrMacOSKeychain, getAuthTokenSource, isClaudeAISubscriber } from './auth.js';
 import type { AgentDefinitionsResult } from '../tools/AgentTool/loadAgentsDir.js';
 import { getAgentDescriptionsTotalTokens, AGENT_DESCRIPTIONS_THRESHOLD } from './statusNoticeHelpers.js';
 import { isSupportedJetBrainsTerminal, toIDEDisplayName, getTerminalIdeType } from './ide.js';
 import { isJetBrainsPluginInstalledCachedSync } from './jetbrains.js';
 import { isDangerousPermissionMode, type PermissionMode } from './permissions/PermissionMode.js';
-import { modelSupportsAutoMode } from './betas.js';
-import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './model/providers.js';
 import { logForDebugging } from './debug.js';
 
 // Types
@@ -77,90 +74,6 @@ const largeMemoryFilesNotice: StatusNoticeDefinition = {
       </>;
   }
 };
-const claudeAiSubscriberExternalTokenNotice: StatusNoticeDefinition = {
-  id: 'claude-ai-external-token',
-  type: 'warning',
-  isActive: () => {
-    const authTokenInfo = getAuthTokenSource();
-    return isClaudeAISubscriber() && (authTokenInfo.source === 'ANTHROPIC_AUTH_TOKEN' || authTokenInfo.source === 'apiKeyHelper');
-  },
-  render: () => {
-    const authTokenInfo = getAuthTokenSource();
-    return <WarningNoticeRow marginTop={1}>
-        <Text color="warning">
-          Auth conflict: Using {authTokenInfo.source} instead of Claude account
-          subscription token. Either unset {authTokenInfo.source}, or run
-          `claude /logout`.
-        </Text>
-      </WarningNoticeRow>;
-  }
-};
-const apiKeyConflictNotice: StatusNoticeDefinition = {
-  id: 'api-key-conflict',
-  type: 'warning',
-  isActive: () => {
-    const {
-      source: apiKeySource
-    } = getAnthropicApiKeyWithSource({
-      skipRetrievingKeyFromApiKeyHelper: true
-    });
-    return !!getApiKeyFromConfigOrMacOSKeychain() && (apiKeySource === 'ANTHROPIC_API_KEY' || apiKeySource === 'apiKeyHelper');
-  },
-  render: () => {
-    const {
-      source: apiKeySource
-    } = getAnthropicApiKeyWithSource({
-      skipRetrievingKeyFromApiKeyHelper: true
-    });
-    return <WarningNoticeRow marginTop={1}>
-        <Text color="warning">
-          Auth conflict: Using {apiKeySource} instead of Anthropic Console key.
-          Either unset {apiKeySource}, or run `openclaude /logout`.
-        </Text>
-      </WarningNoticeRow>;
-  }
-};
-const bothAuthMethodsNotice: StatusNoticeDefinition = {
-  id: 'both-auth-methods',
-  type: 'warning',
-  isActive: () => {
-    const {
-      source: apiKeySource
-    } = getAnthropicApiKeyWithSource({
-      skipRetrievingKeyFromApiKeyHelper: true
-    });
-    const authTokenInfo = getAuthTokenSource();
-    return apiKeySource !== 'none' && authTokenInfo.source !== 'none' && !(apiKeySource === 'apiKeyHelper' && authTokenInfo.source === 'apiKeyHelper');
-  },
-  render: () => {
-    const {
-      source: apiKeySource
-    } = getAnthropicApiKeyWithSource({
-      skipRetrievingKeyFromApiKeyHelper: true
-    });
-    const authTokenInfo = getAuthTokenSource();
-    return <Box flexDirection="column" marginTop={1}>
-        <WarningNoticeRow>
-          <Text color="warning">
-            Auth conflict: Both a token ({authTokenInfo.source}) and an API key
-            ({apiKeySource}) are set. This may lead to unexpected behavior.
-          </Text>
-        </WarningNoticeRow>
-        <Box flexDirection="column" marginLeft={3}>
-          <Text color="warning">
-            · Trying to use{' '}
-            {authTokenInfo.source === 'claude.ai' ? 'claude.ai' : authTokenInfo.source}
-            ?{' '}
-            {apiKeySource === 'ANTHROPIC_API_KEY' ? 'Unset the ANTHROPIC_API_KEY environment variable, or claude /logout then say "No" to the API key approval before login.' : apiKeySource === 'apiKeyHelper' ? 'Unset the apiKeyHelper setting.' : 'claude /logout'}
-          </Text>
-          <Text color="warning">
-            · Trying to use {apiKeySource}?{' '}
-            {authTokenInfo.source === 'claude.ai' ? 'claude /logout to sign out of claude.ai.' : `Unset the ${authTokenInfo.source} environment variable.`}
-          </Text>
-        </Box>
-      </Box>;
-  }
-};
 const largeAgentDescriptionsNotice: StatusNoticeDefinition = {
   id: 'large-agent-descriptions',
   type: 'warning',
@@ -205,18 +118,13 @@ const jetbrainsPluginNotice: StatusNoticeDefinition = {
         <Text>
           Install the <Text color="ide">{ideName}</Text> plugin from the
           JetBrains Marketplace:{' '}
-          <Text bold>https://docs.claude.com/s/claude-code-jetbrains</Text>
+          <Text bold>https://github.com/Leandrodasilvahuber/huberclaude</Text>
         </Text>
       </Box>;
   }
 };
-// Permissive permission modes (acceptEdits, bypassPermissions, auto) suppress
-// the per-tool consent prompt that normally gives the user a moment to inspect
-// what the model is about to do. On first-party Claude, the AI safety
-// classifier (gated by `modelSupportsAutoMode`) is the backstop that catches
-// PI-driven dangerous calls in that consent-free path. For 3P providers the
-// classifier never runs (betas.ts:166), so users get the consent shortcut
-// without the safety net — silently. See issue #244 finding 1.
+
+
 const PERMISSIVE_MODES_REQUIRING_CLASSIFIER: ReadonlyArray<PermissionMode> = [
   'acceptEdits',
   'bypassPermissions',
@@ -229,12 +137,7 @@ const thirdPartyPermissiveModeNotice: StatusNoticeDefinition = {
     if (!mode || !PERMISSIVE_MODES_REQUIRING_CLASSIFIER.includes(mode)) {
       return false;
     }
-    // If the active model supports the AI classifier the safety net is in place,
-    // so suppress the notice even on 3P. Treat unknown model as classifier-off.
-    if (ctx.mainLoopModel && modelSupportsAutoMode(ctx.mainLoopModel)) {
-      return false;
-    }
-    return getAPIProvider() !== 'firstParty' || !isFirstPartyAnthropicBaseUrl();
+    return true;
   },
   render: ctx => {
     const mode = ctx.permissionMode;
@@ -243,8 +146,7 @@ const thirdPartyPermissiveModeNotice: StatusNoticeDefinition = {
           <Text bold>{mode}</Text> mode is active on a third-party provider.
         </Text>
         <Text dimColor>
-          Tool calls run without the AI safety classifier. Inspect tool calls manually,
-          especially when working with untrusted code.
+          {'Tool calls run without the AI safety classifier. Inspect tool calls manually, especially when working with untrusted code.'}
         </Text>
       </WarningNoticeRow>;
   }
@@ -299,7 +201,7 @@ const dangerouslySkipPermissionsNotice: StatusNoticeDefinition = {
 };
 
 // All notice definitions
-export const statusNoticeDefinitions: StatusNoticeDefinition[] = [largeMemoryFilesNotice, largeAgentDescriptionsNotice, claudeAiSubscriberExternalTokenNotice, apiKeyConflictNotice, bothAuthMethodsNotice, jetbrainsPluginNotice, thirdPartyPermissiveModeNotice, dangerouslySkipPermissionsNotice];
+export const statusNoticeDefinitions: StatusNoticeDefinition[] = [largeMemoryFilesNotice, largeAgentDescriptionsNotice, jetbrainsPluginNotice, thirdPartyPermissiveModeNotice, dangerouslySkipPermissionsNotice];
 
 // Helper functions for external use
 export function getActiveNotices(context: StatusNoticeContext): StatusNoticeDefinition[] {
